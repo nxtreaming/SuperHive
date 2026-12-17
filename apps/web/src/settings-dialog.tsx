@@ -610,7 +610,7 @@ export function SettingsDialog({
                 <LocalAgentAdvancedSettings local={local} />
               </section>
             )}
-            {settingsTab === "devices" && local.enabled && (
+            {settingsTab === "devices" && (local.ownerAccess ?? local.enabled) && (
               <section id="settings-panel-devices" role="tabpanel" aria-label={t("设备")}>
                 <div className="settings-panel-heading">
                   <h3>{t("在其他设备登录")}</h3>

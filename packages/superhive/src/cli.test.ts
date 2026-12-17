@@ -14,8 +14,14 @@ async function runCli(...args: string[]): Promise<string> {
 
 // 每个用例都要冷启动 node + tsx，Windows 上单次要 3–4 秒
 describe("service CLI", { timeout: 60_000 }, () => {
-  it("lists restart in the top-level help", async () => {
-    await expect(runCli("--help")).resolves.toContain("hive restart [选项]");
+  it("lists restart and open in the top-level help and open --help", async () => {
+    const top = await runCli("--help");
+    expect(top).toContain("hive restart [选项]");
+    expect(top).toContain("hive open [选项]");
+    const openHelp = await runCli("open", "--help");
+    expect(openHelp).toContain("--print");
+    expect(openHelp).toContain("--data-dir");
+    expect(openHelp).toContain("--port");
   });
 
   it("starts the server when run bare or with only options, and accepts off for stop", async () => {

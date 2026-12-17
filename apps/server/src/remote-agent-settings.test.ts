@@ -37,7 +37,13 @@ describe("hive join 接进来的 Agent 的设置", () => {
     await app.listen({ host: "127.0.0.1", port: 0 });
     closers.push(() => app.close());
     const port = (app.server.address() as AddressInfo).port;
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };

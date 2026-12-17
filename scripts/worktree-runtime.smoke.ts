@@ -206,7 +206,11 @@ try {
   );
   assert.equal(notice.type, "worktree.cleanup");
   if (notice.type !== "worktree.cleanup") throw new Error("No cleanup notice");
-  const session = (await (await fetch(`${serverUrl}/api/local/session`)).json()) as {
+  const session = (await (
+    await fetch(`${serverUrl}/api/local/session`, {
+      headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+    })
+  ).json()) as {
     ownerToken: string;
   };
   const cleanup = await fetch(

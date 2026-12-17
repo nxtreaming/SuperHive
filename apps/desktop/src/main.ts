@@ -126,6 +126,7 @@ import {
   currentQuitReason,
   needsQuitConfirm,
   quitPromptTexts,
+  readStopImpact,
   updateHiveBlockedText,
   updateHiveConfirmTexts,
   trayMenuItems,
@@ -393,6 +394,28 @@ function runApp(): void {
   let quitting = false;
   let shutdownPhase: "idle" | "cleanup" | "quit" = "idle";
   const dataDir = superhiveHome();
+  let secretDataDir = dataDir;
+  const readConnectedLocalSecret = (): string | undefined => {
+    try {
+      const value = readFileSync(path.join(secretDataDir, "local-secret"), "utf8").trim();
+      return value || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const setDevSecretDir = (repo: string | undefined) => {
+    if (repo) {
+      const legacyDir = path.join(repo, "apps", "server", "data");
+      if (
+        existsSync(path.join(legacyDir, "hive.sqlite")) &&
+        existsSync(path.join(legacyDir, "local-secret"))
+      ) {
+        secretDataDir = legacyDir;
+        return;
+      }
+    }
+    secretDataDir = dataDir;
+  };
 
   // ---------- 终端 ----------
   let ptySpawn: PtySpawn | undefined;
@@ -489,7 +512,11 @@ function runApp(): void {
 
   // ---------- 输入框「添加附件」：系统选文件窗口默认打开房间工作区 ----------
   // 网页只给房间 ID；起始目录由主进程自己向本机 Hive 查，选中的文件按上传上限读回去
-  const roomWorkspace = createWorkspaceLookup({ origin: () => hiveOrigin, fetch });
+  const roomWorkspace = createWorkspaceLookup({
+    origin: () => hiveOrigin,
+    fetch,
+    localSecret: readConnectedLocalSecret,
+  });
   ipcMain.handle(
     IPC.pickFiles,
     createPickFilesHandler<IpcMainInvokeEvent>({
@@ -658,12 +685,14 @@ function runApp(): void {
     });
     return installer;
   };
+
   // 「重启以更新」前先看本机 Agent 有没有在执行任务（口径和网页版更新一致，见 restart-gate.ts）；
   // 连着别人起的 Hive 时也问得到（换 Server 前数本机 Agent 用，见 version-skew.ts）
   const localHive = createLocalHiveGet({
     origin: () =>
       owned?.origin ?? (serverInfo?.kind === "connected" ? serverInfo.origin : undefined),
     fetch,
+    localSecret: readConnectedLocalSecret,
     timeoutMs: 5_000,
   });
   /** 往本机 Hive 写的（把访客身份同步过去，见 guest-rooms-sync.ts） */
@@ -671,6 +700,7 @@ function runApp(): void {
     origin: () =>
       owned?.origin ?? (serverInfo?.kind === "connected" ? serverInfo.origin : undefined),
     fetch,
+    localSecret: readConnectedLocalSecret,
     timeoutMs: 15_000,
   });
   /** 访客身份同步给本机 Hive（网页版侧栏也列出这些房间）；joinDeps 建好后才有（在下面 joinDeps 那里放进来） */
@@ -2620,6 +2650,7 @@ function runApp(): void {
   let startingOwned: Promise<OwnedServer> | undefined;
   async function launchOwned(port: number, host?: string): Promise<OwnedServer> {
     if (quitting) throw new Error("SuperHive is quitting");
+    secretDataDir = dataDir;
     const starting = startServer({
       fork,
       serverEntry: path.join(superhiveRoot, "dist", "server", "index.js"),
@@ -2732,6 +2763,9 @@ function runApp(): void {
       start: (port) => launchOwned(port),
     });
     if (found.kind === "existing") {
+      if (found.state?.dataDir) secretDataDir = found.state.dataDir;
+      else if (found.source === "dev") setDevSecretDir(found.dev?.repo);
+      else secretDataDir = dataDir;
       onPhase("connecting");
       console.log(`[superhive-desktop] ${t("connectedExisting", { origin: found.origin })}`);
       serverInfo = {
@@ -3019,7 +3053,13 @@ function runApp(): void {
           pushLan();
           refreshTray();
           if (successor.state) watchExternal(successor.state);
-          if (successor.origin === hiveOrigin) return; // 同一个地址：网页自己会重连
+          secretDataDir = successor.state?.dataDir ?? dataDir;
+          if (successor.origin === hiveOrigin) {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              void syncLocalCookie(mainWindow, successor.origin);
+            }
+            return; // 同一个地址：网页自己会重连
+          }
           if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
           showSplash(mainWindow, "connecting");
           openHive(mainWindow, successor.origin);
@@ -3036,6 +3076,25 @@ function runApp(): void {
         else failSplash(mainWindow, t("serverStopped", { code: String(code) }));
         showMainWindow();
       });
+  }
+
+  async function syncLocalCookie(window: BrowserWindow, origin: string): Promise<boolean> {
+    const secret = readConnectedLocalSecret();
+    if (!secret) return true;
+    try {
+      await window.webContents.session.cookies.set({
+        url: origin,
+        name: "hive_local",
+        value: secret,
+        path: "/",
+        httpOnly: true,
+        sameSite: "strict",
+        expirationDate: Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** 在主窗口里载入本机 Hive 的网页（加载层还盖着，网页画好了再退场） */
@@ -3075,8 +3134,13 @@ function runApp(): void {
     allowedOrigin = page;
     splash?.controller.setPhase("loading");
     buildMenu();
-    // 网页在加载层下面载入；preload 载入时向主进程要地址，换了地址也不用重建窗口
-    void window.loadURL(page).catch(() => undefined);
+    // 网页在加载层下面载入；先种好本机 HttpOnly cookie（写失败则回退到 #local= fragment），换了地址也不用重建窗口
+    void syncLocalCookie(window, origin).then((cookieReady) => {
+      if (window.isDestroyed()) return;
+      const secret = !cookieReady ? readConnectedLocalSecret() : undefined;
+      const target = secret ? `${page}/#local=${encodeURIComponent(secret)}` : page;
+      void window.loadURL(target).catch(() => undefined);
+    });
   }
 
   let booting = false;
@@ -3252,7 +3316,12 @@ function runApp(): void {
   let startHidden = false;
   let tray: Tray | undefined;
   /** 退出前查会断掉什么：等不了太久，查不到就按「不知道」说 */
-  const quickHive = createLocalHiveGet({ origin: () => owned?.origin, fetch, timeoutMs: 2_000 });
+  const quickHive = createLocalHiveGet({
+    origin: () => owned?.origin,
+    fetch,
+    localSecret: readConnectedLocalSecret,
+    timeoutMs: 2_000,
+  });
 
   const readTextFile = (file: string): string | undefined => {
     try {
@@ -3628,17 +3697,7 @@ function runApp(): void {
 
   /** 停掉自带的 Hive 会断掉什么（查不到的项是 undefined） */
   async function stopImpact(): Promise<QuitImpact> {
-    const body = (await quickHive("/api/local/stop-impact")) as
-      Record<keyof QuitImpact, unknown> | undefined;
-    const count = (key: keyof QuitImpact) =>
-      typeof body?.[key] === "number" ? (body[key] as number) : undefined;
-    return {
-      localAgents: count("localAgents"),
-      imConnections: count("imConnections"),
-      otherAgents: count("otherAgents"),
-      remoteDevices: count("remoteDevices"),
-      schedules: count("schedules"),
-    };
+    return readStopImpact(quickHive);
   }
 
   /** 人主动退出、Hive 归桌面端管时：先说清退出会断掉什么，可以选「只关窗口，留在后台」 */

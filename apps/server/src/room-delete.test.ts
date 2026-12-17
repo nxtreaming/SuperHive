@@ -46,7 +46,10 @@ describe("彻底删除房间", () => {
     close = () => app.close();
     const port = (app.server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
-    const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const { ownerToken } = (
+      await app.inject({ url: "/api/local/session", headers: { "x-hive-owner": localSecret } })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { Authorization: "Bearer test-token", "Content-Type": "application/json" };

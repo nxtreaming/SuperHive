@@ -231,7 +231,14 @@ import {
   OwnerPassword,
   ownerPasswordProblem,
 } from "./owner-password.js";
-import { checkLocalRequest, isLauncherRequest } from "./local-access.js";
+import {
+  LOCAL_SECRET_FILENAME,
+  checkLocalOwnerRequest,
+  checkLocalRequest,
+  ensureLocalSecret,
+  isLauncherRequest,
+  writeLocalSecret,
+} from "./local-access.js";
 import { mergeShareUrls } from "./share-urls.js";
 import { NearbyService, type NearbyServiceOptions } from "./nearby.js";
 import { registerNearbyRoutes } from "./nearby-routes.js";
@@ -340,10 +347,12 @@ type Connection = {
   participant?: Participant;
   principal?: Principal;
   lastHeartbeat: number;
-  /** 连接来自 Server 所在的这台电脑（握手时按 isLocal 判断） */
+  /** 连接来自 Server 所在的这台电脑（握手时按网络层 isLocalNetwork 判断；本机 Agent 也走这里） */
   local: boolean;
   /** 仅本机管家拉起的 Bridge 带有，不进入公开成员信息。 */
   localLaunchId?: string;
+  /** 连接具备本机房主凭证（或 --trust-loopback）；推送慢操作和故障提醒时再核对一次 */
+  localOwner: boolean;
   /** Agent 加入时上报的代码版本 */
   version?: AgentCodeVersion | undefined;
   /** Agent 加入时上报的本房间工作目录 */
@@ -633,6 +642,15 @@ export type BuildAppOptions = {
    * delayMs：第一个 Agent 上线后等这么久再挑，同时进来的几个里优先本机的；isLocal 给测试用，默认按本机 Agent 列表判断
    */
   autoLead?: boolean | { delayMs?: number; isLocal?: (name: string) => boolean };
+  /** 本机密钥文件路径（~/.superhive/local-secret）；省略时仅当显式给出文件 databasePath 才写入同目录 */
+  localSecretPath?: string;
+  /** 测试可显式指定本机密钥；省略时每次启动随机生成 */
+  localSecret?: string;
+  /**
+   * 兼容旧版行为：仅凭回环地址、无代理头、本机 Host 就认作本机房主（--trust-loopback / HIVE_TRUST_LOOPBACK=1）。
+   * 默认关闭；不要在反向代理或纯 TCP 转发后面开启。
+   */
+  trustLoopback?: boolean;
 };
 
 function participantKey(roomId: string, username: string): string {
@@ -1279,8 +1297,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
     }),
   ];
-  const isLocal = (request: Parameters<typeof checkLocalRequest>[0]) =>
+  const localSecretPath =
+    options.localSecretPath ??
+    (options.databasePath && options.databasePath !== ":memory:"
+      ? path.join(path.dirname(options.databasePath), LOCAL_SECRET_FILENAME)
+      : undefined);
+  const localSecret =
+    options.localSecret ??
+    (localSecretPath
+      ? ensureLocalSecret(localSecretPath, (reason) => app.log.warn(reason))
+      : randomBytes(32).toString("hex"));
+  registerIncidentSecret(localSecret);
+  if (options.localSecret && localSecretPath) writeLocalSecret(localSecretPath, localSecret);
+  const trustLoopback = options.trustLoopback === true;
+  if (trustLoopback) {
+    app.log.warn(
+      "HIVE_TRUST_LOOPBACK is enabled (--trust-loopback): loopback requests without proxy headers are treated as the local owner. Do NOT enable this behind a reverse proxy or TCP forwarder (nginx without forwarding headers, frp, ssh -R, socat).",
+    );
+  }
+  const isLocalNetwork = (request: Parameters<typeof checkLocalRequest>[0]) =>
     checkLocalRequest(request, undefined, { originPorts: originPorts() });
+  const isLocal = (request: Parameters<typeof checkLocalRequest>[0]) =>
+    checkLocalOwnerRequest(request, localSecret, {
+      originPorts: originPorts(),
+      trustLoopback,
+    });
   /** 给这个请求生成链接、命令用的 Server 地址（见 requestPublicUrl） */
   const linkBase = (request: UrlRequest) =>
     requestPublicUrl(
@@ -1315,7 +1356,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 45_000;
   let shuttingDown = false;
 
-  await app.register(cors, { origin: true });
+  await app.register(cors, {
+    delegator: (request, callback) => {
+      const origin = request.headers.origin;
+      const allowCredentials = Boolean(origin && isLocalNetwork(request).local);
+      callback(null, { origin: true, ...(allowCredentials ? { credentials: true } : {}) });
+    },
+  });
   await app.register(websocket, { options: { maxPayload: LIMITS.maxClientPayloadBytes } });
   // 附件走 multipart 流式上传，写盘时边收边算摘要；不经 JSON，也不进 bodyLimit
   await app.register(multipart, {
@@ -2941,7 +2988,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           );
       return { ...session, busy };
     },
+    ownerToken: localSecret,
     isLocal,
+    isLocalNetwork,
+    now: clock,
     /** 房主给本机 Agent 在这个房间里换新会话：Bridge 确认后返回，queued 表示它手上有任务、做完再换 */
     newAgentSession: async (roomId: string, agentName: string, sessionScope?: string) => {
       if (!database.getRoom(roomId))
@@ -3625,13 +3675,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /**
-   * 这台电脑上的房主页面：用总令牌（不是登录设备、不是访客）、从本机连进来的人。
-   * 慢操作带着仓库路径和调用来源，只给他们看。不要求本机凭证（x-hive-owner）：它随本机 Agent
-   * 管理一起关掉（沙箱里就没有），而能用总令牌从本机连进来的，本来就能读这台电脑上的数据库。
+   * 这台电脑上的房主页面：用总令牌（不是登录设备、不是访客）、从本机连进来并带有效本机凭证（或开启 --trust-loopback）的人。
+   * 慢操作带着仓库路径和调用来源，只给他们看。
    */
   function isLocalOwner(connection: Connection): boolean {
     return (
-      connection.local &&
+      connection.localOwner &&
       connection.participant?.type === "human" &&
       connection.principal?.kind === "admin" &&
       connection.principal.deviceId === undefined
@@ -10906,7 +10955,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get<{ Params: { id: string } }>("/api/attachments/:id/local-path", async (request, reply) => {
     const principal = guard(request, reply);
     if (!principal) return;
-    if (principal.kind !== "admin" || !isLocal(request).local) {
+    if (principal.kind !== "admin" || !isLocalNetwork(request).local) {
       return reply
         .code(403)
         .send({ ...errorText(serverText("error.attachment.localOnly")), code: "LOCAL_ONLY" });
@@ -10945,7 +10994,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     try {
       const configured = localAgents?.list().find((item) => item.name === participant.username);
       if (
-        !isLocal(request.raw).local ||
+        !isLocalNetwork(request.raw).local ||
         guestSessionOf(participant) ||
         !configured ||
         configured.access === "read-only"
@@ -11309,7 +11358,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       },
       updateWhiteboard: async (input) => {
         if (input.claim) {
-          const workspace = localWorktreeAgent(participant, isLocal(request.raw).local, false);
+          const workspace = localWorktreeAgent(
+            participant,
+            isLocalNetwork(request.raw).local,
+            false,
+          );
           const repository = await worktreeRepository(workspace);
           const claimed = await worktreeRepository(input.claim.repo);
           if (repository.commonDir !== claimed.commonDir)
@@ -11337,7 +11390,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return { entry: result.entry, changed: result.changed };
       },
       createWorktree: async (input) => {
-        const workspace = localWorktreeAgent(participant, isLocal(request.raw).local, true);
+        const workspace = localWorktreeAgent(participant, isLocalNetwork(request.raw).local, true);
         const { invocation, requester } = ownerTask(
           participant,
           serverText("action.worktree"),
@@ -11373,9 +11426,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         };
       },
       listWorktrees: () =>
-        worktrees.list(localWorktreeAgent(participant, isLocal(request.raw).local, false)),
+        worktrees.list(localWorktreeAgent(participant, isLocalNetwork(request.raw).local, false)),
       removeWorktree: (input) => {
-        const workspace = localWorktreeAgent(participant, isLocal(request.raw).local, true);
+        const workspace = localWorktreeAgent(participant, isLocalNetwork(request.raw).local, true);
         const { requester, guest } = ownerTask(
           participant,
           serverText("action.worktree"),
@@ -12806,7 +12859,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const connection: Connection = {
       socket,
       lastHeartbeat: Date.now(),
-      local: isLocal(request).local,
+      local: isLocalNetwork(request).local,
+      localOwner: isLocal(request).local,
       ...(tunnel ? { tunnel: { sessionId: tunnel.sessionId } } : {}),
     };
     connections.add(connection);
@@ -13955,6 +14009,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   // 到点就断开访客，不等它下一次操作；每次操作和重连时也会复核
   const accessTimer = setInterval(sweepExpiredAccess, options.accessSweepMs ?? 10_000);
   // 测试里直接触发清理
+  app.decorate("localSecret", localSecret);
   app.decorate("attachmentStore", attachments);
   app.decorate("runSchedules", runSchedules);
   app.decorate("hiveDatabase", database);

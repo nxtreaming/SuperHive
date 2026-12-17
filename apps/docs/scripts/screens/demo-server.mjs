@@ -1520,9 +1520,11 @@ function backdateMerged(databasePath) {
 }
 
 /** 「已合入可清理」的提示要等 Server 扫过一轮任务目录（上面 worktreeScan 设成 5 秒一轮）后才有，等到了再开始截图 */
-async function waitForCleanupNotice(url) {
+async function waitForCleanupNotice(url, localSecret) {
   // 本机接口要带本机房主凭证，网页也是先从 /api/local/session 取
-  const session = await (await fetch(`${url}/api/local/session`)).json();
+  const session = await (
+    await fetch(`${url}/api/local/session`, { headers: { "X-Hive-Owner": localSecret } })
+  ).json();
   const headers = { "X-Hive-Owner": session.ownerToken ?? "" };
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
@@ -1657,7 +1659,7 @@ const assets = {
 const scenario = await playScenario(url, token, assets);
 members = scenario.members;
 backdate(databasePath, { ...scenario, fixed: feishuTimes });
-await waitForCleanupNotice(url);
+await waitForCleanupNotice(url, app.localSecret);
 backdateMerged(databasePath);
 // 控制口：截图脚本截每张图前 POST 一份演示状态（只监听 127.0.0.1，和 Server 分开，不进 Hive 的接口）
 control = http.createServer((request, response) => {

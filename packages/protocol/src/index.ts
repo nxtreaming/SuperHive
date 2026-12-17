@@ -3105,12 +3105,13 @@ export const localSessionResponseSchema = z.union([
     reasonText: serverTextSchema.optional(),
     /**
      * 本机 Agent 关着（--no-local-agents）但请求方是房主：不用本机 Agent 的房主操作（消息保留、手动清理、
-     * 数据占用）照样能用。local 带房主令牌，device 用设备令牌
+     * 数据占用、在其他设备登录、房主密码、对外访问地址）照样能用。local 带房主令牌，device 用设备令牌
      */
     owner: z
       .object({
         mode: z.enum(["local", "device"]),
         ownerToken: z.string().optional(),
+        deviceId: z.string().optional(),
         hostLabel: z.string(),
       })
       .optional(),

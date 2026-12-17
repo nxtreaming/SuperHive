@@ -490,7 +490,13 @@ describe("runtime config routes", () => {
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };
@@ -570,7 +576,13 @@ describe("runtime config routes", () => {
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };
@@ -655,7 +667,13 @@ describe("runtime config routes", () => {
       },
     });
     close = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json() as {
       ownerToken: string;
     };
     const owner = { "x-hive-owner": session.ownerToken };

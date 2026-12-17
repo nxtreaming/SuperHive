@@ -820,12 +820,12 @@ export function App({
   useEffect(() => {
     if (telemetryReady && local.mode === "local") reportTelemetryLocale(locale);
   }, [telemetryReady, local.mode, locale]);
-  // 「Agent 运行时」「插件」「其他设备」只给房主：本机页面或房主凭据登录的设备（两者同等）
+  // 「Agent 运行时」只给能管本机 Agent 的房主；「设备」「插件」给所有房主（本机 Agent 关着时也能用）
   const visibleSettingsTabs = settingsTabs.filter((tab) =>
-    tab.id === "plugins"
-      ? local.ownerAccess
-      : tab.id === "runtimes" || tab.id === "devices"
-        ? local.enabled
+    tab.id === "runtimes"
+      ? local.enabled
+      : tab.id === "devices" || tab.id === "plugins"
+        ? (local.ownerAccess ?? local.enabled)
         : true,
   );
   useEffect(() => {
@@ -1107,6 +1107,7 @@ export function App({
     let cancelled = false;
     const timeout = window.setTimeout(() => controller.abort(), 8_000);
     fetch(`${base}/api/meta`, {
+      credentials: "include",
       signal: controller.signal,
       ...(ownerToken ? { headers: { Authorization: `Bearer ${ownerToken}` } } : {}),
     })
@@ -2394,7 +2395,9 @@ export function App({
   }, [authToken, base, currentRoomId, imDialogOpen, showOnboarding]);
 
   // 首次引导的「设房主密码」一步：只有 Hive 所在电脑和房主设备上有（别处改不了）；设置弹窗关上时重新查，刚设好就打勾
-  const ownerPasswordStepEnabled = Boolean(local.enabled && local.ownerPasswordStatus);
+  const ownerPasswordStepEnabled = Boolean(
+    (local.ownerAccess ?? local.enabled) && local.ownerPasswordStatus,
+  );
   const { ownerPasswordStatus } = local;
   const [ownerPassword, setOwnerPassword] = useState<OwnerPasswordStatus>();
   useEffect(() => {
@@ -4143,7 +4146,9 @@ export function App({
                 }
               : undefined
           }
-          openOwnerDevices={local.enabled ? () => setOwnerDevicesOpen(true) : undefined}
+          openOwnerDevices={
+            (local.ownerAccess ?? local.enabled) ? () => setOwnerDevicesOpen(true) : undefined
+          }
           incidentEntry={
             incidents.enabled
               ? {
@@ -4870,7 +4875,7 @@ export function App({
         />
       )}
 
-      {ownerDevicesOpen && local.enabled && (
+      {ownerDevicesOpen && (local.ownerAccess ?? local.enabled) && (
         <OwnerDevicesDialog
           local={local}
           onClose={() => {

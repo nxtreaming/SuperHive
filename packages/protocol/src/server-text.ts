@@ -576,6 +576,10 @@ export const serverTexts = {
     zh: "跨站请求不能使用本机 Agent",
     en: "Cross-site requests can't use local agents",
   },
+  "error.local.credentialRequired": {
+    zh: "需要本机房主凭证：请通过启动链接打开，或输入房主凭据登录",
+    en: "Local owner credential required. Open from the local launch link or sign in with owner credentials.",
+  },
   "invocation.approvalWaiting": {
     zh: "等你批准：{summary}",
     en: "Waiting for your approval: {summary}",

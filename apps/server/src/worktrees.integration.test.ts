@@ -1136,7 +1136,13 @@ describe("worktree MCP permissions and bindings", () => {
       "x-hive-room": "general",
       "x-hive-agent-name": "helper",
     };
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const ownerHeaders = { "x-hive-owner": session.ownerToken };
     const lookup = (messageIds: string[]) =>
       app.inject({ method: "POST", url: "/api/agent/worktree", headers, payload: { messageIds } });
@@ -1362,7 +1368,13 @@ describe("worktree MCP permissions and bindings", () => {
     expect(notice).toMatchObject({ type: "worktree.cleanup", count: 1, state: "available" });
     if (notice.type !== "worktree.cleanup") throw new Error("Missing cleanup notice");
     expect(helper.events.some((event) => event.type === "worktree.cleanup")).toBe(false);
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const ownerHeaders = { "x-hive-owner": session.ownerToken };
     const lightweight = await app.inject({
       method: "GET",
@@ -1439,7 +1451,13 @@ describe("worktree MCP permissions and bindings", () => {
     writeFileSync(path.join(repo, "test.txt"), "feature (rebased)\n");
     await git(repo, ["commit", "-am", "feature (rebased)"]);
     await finish(owner, helper, task);
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const ownerHeaders = { "x-hive-owner": session.ownerToken };
     const url = `/api/local/worktrees/general/items/${worktree.id}/discard`;
     const item = (
@@ -1566,7 +1584,13 @@ describe("worktree MCP permissions and bindings", () => {
     const task = await run(owner, helper, "helper");
     const worktree = (await call("hive_worktree_create", { slug: "feature" })).structuredContent!
       .worktree as ManagedWorktree;
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const active = async () =>
       (
         (

@@ -213,7 +213,12 @@ describe("default lead agent with local agents", () => {
   async function supervised() {
     const databasePath = tempDatabase();
     const hub = await hive({ databasePath, supervisor: true });
-    const session = (await hub.app.inject({ url: "/api/local/session" })).json();
+    const session = (
+      await hub.app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (hub.app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const headers = { "x-hive-owner": session.ownerToken as string };
     const create = async (name: string) => {
       const response = await hub.app.inject({

@@ -191,6 +191,7 @@ pnpm preview:sandbox --from-data ~/.superhive -- \
 
 ```text
 hive start              后台启动 Hive Server 和 Web UI
+hive open               带着本机房主凭证在浏览器打开正在运行的 Hive
 hive stop               停止当前用户启动的服务
 hive restart            重启并沿用原来的启动配置
 hive autostart on|off|status  登录后自动启动 Hive Server
@@ -504,10 +505,11 @@ Agent 的行为规则有一份权威来源：`apps/server/src/agent-instructions
 - `full` 会移除 Hive 配置的 Provider 沙箱和审批限制，可能执行当前系统用户有权进行的任何操作。
 - 「在本机启动」只对房主开放：同一台电脑上的本机房主，或凭房主凭据登录的房主设备。本机房主的每个请求都必须同时满足以下条件，join token 不能用来启动进程：
   - 对端是回环地址或本机网卡地址；
-  - 没有经过反向代理（带 `X-Forwarded-For` 等转发头的请求会被拒绝）；
+  - 没有经过反向代理或 CDN（带 `Forwarded`、`Via`、`X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`X-Forwarded-Port`、`X-Forwarded-Server`、`X-Real-IP`、`CF-Connecting-IP`、`True-Client-IP`、`X-Client-IP`、`X-Cluster-Client-IP`、`Fastly-Client-IP`、`CDN-Loop` 等转发头的请求会被拒绝；该防御层在开启 `--trust-loopback` 时依赖代理正确添加这些头，而纯 TCP 转发不会添加任何 HTTP 头）；
   - `Host` 是 `localhost` 或本机 IP（防 DNS rebinding）；
-  - `Origin` 属于本机（防跨站请求）；
-  - 带有 Server 每次启动时生成的房主凭证。
+  - `Origin` 属于本机且端口一致或已登记（防跨站请求）；
+  - 默认必须带有数据目录 `local-secret` 中的本机密钥（首次启动时生成并在后续重启时沿用，文件为空或格式无效时重新生成并告警；POSIX 下权限 `0600`，Windows 下位于当前用户目录 `~/.superhive`），经 `/api/local/exchange` 兑换为长期有效（1 年）的 `HttpOnly; SameSite=Strict` cookie（`hive_local`）或经 `X-Hive-Owner` 请求头携带，并以 `timingSafeEqual` 校验；仅当显式开启 `--trust-loopback`（`HIVE_TRUST_LOOPBACK=1`，默认关）时才退回仅凭网络特征认定本机房主。如需轮换或吊销已泄露的密钥，必须先停止 Server，删除数据目录中的 `local-secret` 后再重新启动（运行中仅删文件不会改变内存中的当前密钥），重启生成新密钥后旧 `hive_local` cookie 与 `#local=` 链接随即失效。残余暴露面：`hive open` / `hive start` 打开页面时会把带 `#local=<密钥>` 的 URL 作为参数传给 `cmd` 或浏览器进程（启动浏览器失败时也会带警示打印到终端），本机可读取进程参数的程序可能观测到该凭证。
+  - 本机 Agent 进程（`/api/attachments/:id/local-path`、`/api/agent/worktree`、`/mcp` 任务线与 WS `connection.local`）只做网络层本机校验并依赖其 `joinToken` / 在线 Agent 身份，不持有 `local-secret`，也不会因此获得 `/api/local/*` 的房主权限。
 - 房主设备凭设备令牌（`Authorization: Bearer hod_…`）调 `/api/local/*`，和本机房主同等，不用申请或批准；`Origin` 校验、经代理的可疑来源拦截照旧，设备上的操作推一条审计提醒到房主 IM。会在 Server 所在电脑屏幕上弹窗口的接口（开终端、在访达中显示、用默认应用打开附件、运行时登录、MCP 登录）只限本机，详见 [日常使用](usage.md#房主在其他设备上登录)。
 - 房主自己用 `hive join` 接进来的 Agent（不归本机 Agent 管）：Bridge 加入时在 `participant.join` 里带 `features: ["settings", "models"]`（只在凭房主凭据、没有本机 Server 管着时带），Server 按 Agent 名字存网页上设的模型和思考强度，加入时先于快照推 `agent.settings`，改了再推；网页要看模型时 Server 发 `agent.models.request`，Bridge 回 `agent.models`。接口是 `GET /api/local/rooms/:roomId/remote-agents/:name`、`PUT …/settings`、`GET …/models`；访客带进来的 403，本机 Agent 400，在线的旧版 Bridge（没声明 settings）409 `REMOTE_AGENT_BRIDGE_OUTDATED`。
 - 在本机启动的工作区和完全访问都必须指定工作目录，目录由服务端校验，并以真实路径（realpath）存储；join token 通过环境变量传给子进程，不出现在进程参数里。用 `hive start --no-local-agents` 或 `HIVE_LOCAL_AGENTS=0` 可以整体关闭这项功能。

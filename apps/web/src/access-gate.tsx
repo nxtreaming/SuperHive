@@ -9,6 +9,7 @@ import {
   fetchAccess,
   formatDeadline,
   insecurePasswordTransport,
+  isLocalBrowserHost,
   isOwnerDeviceToken,
   ownerPasswordLogin,
   ownerPasswordSetup,
@@ -16,6 +17,8 @@ import {
   ownerTokenLogin,
   parseHandoffHash,
   parseInviteHash,
+  parseLocalHash,
+  exchangeLocalSecret,
   previewInvite,
   redeemHandoff,
   redeemInvite,
@@ -171,11 +174,28 @@ export function AccessGate() {
       const timeout = window.setTimeout(() => controller.abort(), 8_000);
       const invite = parseInviteHash(window.location.hash);
       const handoff = parseHandoffHash(window.location.hash);
+      const localHash = parseLocalHash(window.location.hash);
       const login = new URLSearchParams(window.location.search).get("login") ?? undefined;
       const setup = new URLSearchParams(window.location.search).get("setup") ?? undefined;
       const guestToken = localStorage.getItem(GUEST_TOKEN_KEY) ?? undefined;
       let ownerToken = localStorage.getItem(OWNER_TOKEN_KEY) ?? undefined;
       try {
+        // 本机启动链接带来的 #local=<密钥>：立刻从地址栏清掉，再 POST 换成 HttpOnly cookie
+        if (localHash.secret) {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            localHash.nextHash || `${window.location.pathname}${window.location.search}`,
+          );
+          const exchanged = await exchangeLocalSecret(base, localHash.secret, controller.signal)
+            .then(() => true)
+            .catch(() => false);
+          if (reevaluate.current) return;
+          if (exchanged) {
+            localStorage.removeItem(OWNER_TOKEN_KEY);
+            ownerToken = undefined;
+          }
+        }
         // 旧版网页在别的电脑上存的是接入令牌原文：先换成房主设备会话，网页不再留着原文。
         // 换不成（Server 是旧版、令牌换过、一时连不上）就照旧用它，下次打开再换
         if (ownerToken && !isOwnerDeviceToken(ownerToken) && !guestToken && !login) {
@@ -922,6 +942,13 @@ function NoAccess({
   // 连不上时登不进去，「房主登录」入口先不给
   const reachable = reason !== "unreachable";
   const ownerPanel = reachable && showOwner === "password";
+  const localHint = isLocalBrowserHost(window.location.hostname) ? (
+    <p className="fine-print access-owner-hint">
+      {t(
+        "在这台电脑上运行 `hive open` 可直接以房主身份打开；或用启动日志里的一次性链接设置房主密码",
+      )}
+    </p>
+  ) : null;
   return (
     <>
       <div className="login-form-heading">
@@ -963,6 +990,7 @@ function NoAccess({
               </Button>
             </>
           )}
+          {localHint}
           <Button
             variant="link"
             className="access-owner-link"
@@ -979,7 +1007,10 @@ function NoAccess({
           </Button>
         </>
       ) : showOwner === "token" && reachable ? (
-        <OwnerTokenForm onJoinToken={onJoinToken} onBack={() => setShowOwner("password")} />
+        <>
+          <OwnerTokenForm onJoinToken={onJoinToken} onBack={() => setShowOwner("password")} />
+          {localHint}
+        </>
       ) : reachable ? (
         <Button
           variant="secondary"

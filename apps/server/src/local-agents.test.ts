@@ -31,6 +31,7 @@ import {
   type SpawnAgent,
 } from "./local-agents.js";
 import { BeeStatusProbe } from "./bee-config.js";
+import { PublicUrlSetting, publicUrlOptions } from "./public-url-setting.js";
 
 class FakeChild implements ChildHandle {
   readonly pid: number;
@@ -174,7 +175,14 @@ describe("local agent routes", () => {
       },
     });
     closeApp = () => app.close();
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json() as {
       enabled: boolean;
       ownerToken?: string;
     };
@@ -785,7 +793,14 @@ describe("local agent routes", () => {
       localAgents: { cli, serverUrl: "http://127.0.0.1:8787", spawn: fakeSpawner().spawn, probe },
     });
     closeApp = () => app.close();
-    const { ownerToken } = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    const { ownerToken } = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": localSecret },
+      })
+    ).json();
     const pair = (
       await app.inject({
         method: "POST",
@@ -880,8 +895,23 @@ describe("local agent routes", () => {
   it("is disabled when the server was started without local agents", async () => {
     const app = await buildApp({ databasePath: ":memory:", staticDir: "/definitely-not-present" });
     closeApp = () => app.close();
-    // 本机来的房主照样拿到凭证：消息保留、数据占用这些不用本机 Agent 的房主操作还能用（见 room-retention-routes.test.ts）
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+    // 无本机凭证时不给 ownerToken
     expect((await app.inject({ method: "GET", url: "/api/local/session" })).json()).toEqual({
+      enabled: false,
+      reason: "本机 Agent 已在服务端关闭。",
+      reasonText: { key: "error.localAgent.disabled" },
+    });
+    // 本机来的房主照样拿到凭证：消息保留、数据占用这些不用本机 Agent 的房主操作还能用（见 room-retention-routes.test.ts）
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/local/session",
+          headers: { "x-hive-owner": localSecret },
+        })
+      ).json(),
+    ).toEqual({
       enabled: false,
       reason: "本机 Agent 已在服务端关闭。",
       reasonText: { key: "error.localAgent.disabled" },
@@ -903,6 +933,253 @@ describe("local agent routes", () => {
     });
     expect((await app.inject({ method: "GET", url: "/api/local/agents" })).statusCode).toBe(404);
   });
+
+  it("allows owner-devices, owner-password, owner-token, and public-url without local agents, while rejecting non-owners and keeping agent routes 404", async () => {
+    const publicUrlDir = mkdtempSync(path.join(tmpdir(), "hive-no-agents-url-"));
+    const setting = new PublicUrlSetting({ file: path.join(publicUrlDir, "public-url.json") });
+    const app = await buildApp({
+      databasePath: ":memory:",
+      token: "join-token",
+      staticDir: "/definitely-not-present",
+      ...publicUrlOptions(setting, () => "http://192.168.1.110:8787"),
+    });
+    closeApp = async () => {
+      await app.close();
+      rmSync(publicUrlDir, { recursive: true, force: true });
+    };
+    const localSecret = (app as unknown as { localSecret: string }).localSecret;
+
+    // 1. 本机房主（x-hive-owner 与 /api/local/exchange 签发的 cookie）都能使用「在其他设备登录」整块
+    const exchanged = await app.inject({
+      method: "POST",
+      url: "/api/local/exchange",
+      payload: { secret: localSecret },
+    });
+    expect(exchanged.statusCode).toBe(200);
+    const cookieHeader = exchanged.headers["set-cookie"];
+    const cookie =
+      (Array.isArray(cookieHeader) ? cookieHeader[0] : cookieHeader)?.split(";")[0] ?? "";
+    expect(cookie).toContain("hive_local=");
+
+    const localHeader = { "x-hive-owner": localSecret };
+    const localCookie = { cookie };
+    for (const auth of [localHeader, localCookie]) {
+      const session = (
+        await app.inject({ method: "GET", url: "/api/local/session", headers: auth })
+      ).json();
+      expect(session).toMatchObject({
+        enabled: false,
+        owner: { mode: "local", ownerToken: localSecret, hostLabel: expect.any(String) },
+      });
+    }
+
+    const pairRes = await app.inject({
+      method: "POST",
+      url: "/api/local/owner-devices/pair",
+      headers: localCookie,
+      payload: { origin: "http://10.0.0.8:8787" },
+    });
+    expect(pairRes.statusCode).toBe(200);
+    const pairBody = pairRes.json() as { url: string; expiresAt: string; qrDataUrl: string };
+    expect(pairBody.url).toContain("?login=");
+    expect(pairBody.qrDataUrl).toMatch(/^data:image\/png;base64,/);
+
+    expect(
+      (
+        await app.inject({ method: "GET", url: "/api/local/owner-token", headers: localHeader })
+      ).json(),
+    ).toEqual({ token: "join-token" });
+    expect(
+      (
+        await app.inject({ method: "GET", url: "/api/local/owner-password", headers: localCookie })
+      ).json(),
+    ).toEqual({ set: false });
+
+    const setPwd = await app.inject({
+      method: "PUT",
+      url: "/api/local/owner-password",
+      headers: localHeader,
+      payload: { password: "secret-password" },
+    });
+    expect(setPwd.statusCode).toBe(200);
+    expect(setPwd.json()).toMatchObject({ set: true });
+
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: "/api/local/public-url",
+          headers: localHeader,
+          payload: { url: "https://hive.example.com" },
+        })
+      ).json(),
+    ).toEqual({ url: "https://hive.example.com" });
+    expect(
+      (
+        await app.inject({ method: "GET", url: "/api/local/public-url", headers: localCookie })
+      ).json(),
+    ).toEqual({ url: "https://hive.example.com" });
+
+    // 本机 Agent 相关接口仍然保持 404
+    for (const url of [
+      "/api/local/agents",
+      "/api/local/providers",
+      "/api/local/directories",
+      "/api/local/keep-awake",
+    ]) {
+      expect((await app.inject({ method: "GET", url, headers: localHeader })).statusCode).toBe(404);
+    }
+
+    // 2. 房主设备（扫码登录后拿到的 hod_ 令牌）照样可用，并拿到 deviceId
+    const ticket = new URL(pairBody.url).searchParams.get("login")!;
+    const redeemed = (
+      await app.inject({
+        method: "POST",
+        url: "/api/owner-login",
+        payload: { ticket, deviceName: "iPhone" },
+        remoteAddress: "203.0.113.10",
+      })
+    ).json() as { token: string; device: { id: string } };
+    const deviceAuth = { authorization: `Bearer ${redeemed.token}` };
+    const deviceCall = (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: object) =>
+      app.inject({
+        method,
+        url,
+        remoteAddress: "203.0.113.10",
+        headers: deviceAuth,
+        ...(payload ? { payload } : {}),
+      });
+
+    expect((await deviceCall("GET", "/api/local/session")).json()).toMatchObject({
+      enabled: false,
+      owner: { mode: "device", deviceId: redeemed.device.id, hostLabel: expect.any(String) },
+    });
+    expect((await deviceCall("GET", "/api/local/owner-devices")).json()).toMatchObject({
+      devices: [expect.objectContaining({ id: redeemed.device.id, name: "iPhone" })],
+    });
+    expect((await deviceCall("GET", "/api/local/owner-token")).json()).toEqual({
+      token: "join-token",
+    });
+    expect((await deviceCall("POST", "/api/local/owner-devices/pair")).statusCode).toBe(200);
+
+    // 设备上改/删已设密码需输对当前密码
+    expect(
+      (await deviceCall("PUT", "/api/local/owner-password", { password: "new-password-1" }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await deviceCall("DELETE", "/api/local/owner-password", { current: "secret-password" }))
+        .statusCode,
+    ).toBe(200);
+
+    // 另登一台设备后 revoke-all 只保留自己，再删自己后会话失效
+    const secondDevice = (
+      await app.inject({
+        method: "POST",
+        url: "/api/owner-token/login",
+        payload: { token: "join-token", deviceName: "iPad" },
+        remoteAddress: "203.0.113.11",
+      })
+    ).json() as { token: string; device: { id: string } };
+    expect((await deviceCall("POST", "/api/local/owner-devices/revoke-all")).json()).toEqual({
+      revoked: 1,
+    });
+    expect(
+      (
+        await app.inject({
+          method: "GET",
+          url: "/api/local/owner-devices",
+          remoteAddress: "203.0.113.11",
+          headers: { authorization: `Bearer ${secondDevice.token}` },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (await deviceCall("DELETE", `/api/local/owner-devices/${redeemed.device.id}`)).statusCode,
+    ).toBe(200);
+    expect((await deviceCall("GET", "/api/local/session")).json()).not.toHaveProperty("owner");
+    expect((await deviceCall("GET", "/api/local/owner-devices")).statusCode).toBe(401);
+
+    // 3. 非房主（无凭据本机、经代理、远端 IP、跨站 Origin、joinToken、访客令牌）全部拒绝
+    const invite = (
+      await app.inject({
+        method: "POST",
+        url: "/api/invites",
+        headers: { authorization: "Bearer join-token" },
+        payload: { roomId: "general" },
+      })
+    ).json() as { token: string };
+    const routes = [
+      ["GET", "/api/local/owner-devices"],
+      ["DELETE", "/api/local/owner-devices/missing"],
+      ["POST", "/api/local/owner-devices/revoke-all"],
+      ["POST", "/api/local/owner-devices/pair"],
+      ["GET", "/api/local/owner-token"],
+      ["GET", "/api/local/owner-password"],
+      ["PUT", "/api/local/owner-password"],
+      ["DELETE", "/api/local/owner-password"],
+      ["GET", "/api/local/public-url"],
+      ["PUT", "/api/local/public-url"],
+    ] as const;
+
+    const nonOwners: Array<{
+      label: string;
+      headers: Record<string, string>;
+      remoteAddress?: string;
+    }> = [
+      { label: "unauthenticated localhost", headers: {} },
+      {
+        label: "proxied with localSecret",
+        headers: { ...localHeader, "x-forwarded-for": "198.51.100.7" },
+      },
+      {
+        label: "remote ip with localSecret",
+        headers: localHeader,
+        remoteAddress: "203.0.113.5",
+      },
+      {
+        label: "cross-site origin with localSecret",
+        headers: { ...localHeader, origin: "https://evil.example" },
+      },
+      {
+        label: "join token on localhost",
+        headers: { authorization: "Bearer join-token", "x-hive-owner": "join-token" },
+      },
+      {
+        label: "guest token on localhost",
+        headers: { authorization: `Bearer ${invite.token}` },
+      },
+      {
+        label: "guest token from remote",
+        headers: { authorization: `Bearer ${invite.token}` },
+        remoteAddress: "203.0.113.9",
+      },
+    ];
+
+    for (const actor of nonOwners) {
+      const sessionRes = await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: actor.headers,
+        ...(actor.remoteAddress ? { remoteAddress: actor.remoteAddress } : {}),
+      });
+      expect(sessionRes.json(), actor.label).not.toHaveProperty("owner");
+      for (const [method, url] of routes) {
+        const res = await app.inject({
+          method,
+          url,
+          headers: actor.headers,
+          ...(actor.remoteAddress ? { remoteAddress: actor.remoteAddress } : {}),
+          ...(method === "PUT" && url === "/api/local/owner-password"
+            ? { payload: { password: "attempt-password" } }
+            : method === "PUT" && url === "/api/local/public-url"
+              ? { payload: { url: "https://evil.example" } }
+              : {}),
+        });
+        expect([401, 403], `${actor.label} -> ${method} ${url}`).toContain(res.statusCode);
+      }
+    }
+  }, 20_000);
 
   it("requires both the owner token and a local request; the join token is not enough", async () => {
     const { app, owner } = await setup();

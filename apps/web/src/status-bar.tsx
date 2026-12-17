@@ -723,7 +723,9 @@ export function StatusBar(props: StatusBarProps) {
 
   // 房主密码：本机和房主设备能设。没设时状态栏给个入口（手机、iPad 从别的地址打开只能扫码或贴令牌）；
   // 设置弹窗关上时重新查，刚设好就收起
-  const ownerPasswordEnabled = Boolean(local.enabled && local.ownerPasswordStatus);
+  const ownerPasswordEnabled = Boolean(
+    (local.ownerAccess ?? local.enabled) && local.ownerPasswordStatus,
+  );
   const { ownerPasswordStatus } = local;
   const [ownerPassword, setOwnerPassword] = useState<OwnerPasswordStatus>();
   useEffect(() => {

@@ -302,6 +302,64 @@ describe("房主设备上的本机功能", () => {
     await user.click(within(dialog).getByRole("button", { name: "全部退出" }));
     await waitFor(() => expect(revokeAllOwnerDevices).toHaveBeenCalledOnce());
   });
+
+  it("本机 Agent 关着（enabled=false）且带 owner 时：入口可用，能拉设备、发二维码、改密码、复制房主令牌", async () => {
+    const user = userEvent.setup();
+    for (const owner of [
+      { mode: "local", ownerToken: "owner-token", hostLabel: "studio-mac" },
+      { mode: "device", deviceId: DEVICE_ID, hostLabel: "studio-mac" },
+    ] as const) {
+      const devices = [
+        { id: DEVICE_ID, name: "iPhone", source: "pair", createdAt: "", lastSeenAt: "" },
+        { id: "other", name: "iPad", source: "im", createdAt: "", lastSeenAt: "" },
+      ];
+      const calls = fakeServer((call) => {
+        if (call.url.endsWith("/api/local/session"))
+          return json({ enabled: false, reason: "本机 Agent 已关闭", owner });
+        if (call.url.endsWith("/api/local/owner-devices")) return json({ devices });
+        if (call.url.endsWith("/api/local/owner-password")) return json({ set: true });
+        if (call.url.endsWith("/api/local/owner-token")) return json({ token: "join-secret" });
+        return undefined;
+      });
+      function Harness() {
+        const local = useLocalAgents("", true, owner.mode === "device" ? DEVICE_TOKEN : undefined);
+        return <OwnerDevicesPanel local={local} />;
+      }
+      render(<Harness />);
+      expect(await screen.findByRole("button", { name: "显示登录二维码" })).toBeTruthy();
+      expect(screen.getByText("房主接入令牌（高级）")).toBeTruthy();
+      expect(await screen.findByRole("button", { name: "修改密码" })).toBeTruthy();
+      expect(await screen.findAllByRole("button", { name: "退出登录" })).toHaveLength(2);
+      if (owner.mode === "device") {
+        expect(screen.getByText("iPhone（这台）")).toBeTruthy();
+        expect(screen.getByRole("button", { name: "退出其他所有设备" })).toBeTruthy();
+      } else {
+        expect(screen.getByRole("button", { name: "全部退出" })).toBeTruthy();
+      }
+      // 展开高级并复制房主接入令牌
+      await user.click(screen.getByText("房主接入令牌（高级）"));
+      await user.click(screen.getByRole("button", { name: "复制令牌" }));
+      await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("join-secret"));
+      const tokenCall = calls.find((call) => call.url.endsWith("/api/local/owner-token"))!;
+      if (owner.mode === "local") expect(tokenCall.headers.get("X-Hive-Owner")).toBe("owner-token");
+      else expect(tokenCall.headers.get("Authorization")).toBe(`Bearer ${DEVICE_TOKEN}`);
+      expect(calls.some((call) => call.url.endsWith("/api/local/agents"))).toBe(false);
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+
+    // 非房主（enabled=false 且 ownerAccess=false）：面板不渲染
+    const guest = {
+      enabled: false,
+      canManage: false,
+      ownerAccess: false,
+      ownerDevices: vi.fn(async () => []),
+      ownerPasswordStatus: vi.fn(async () => ({ set: false })),
+    } as unknown as LocalAgentsState;
+    const { container } = render(<OwnerDevicesPanel local={guest} />);
+    expect(container.firstChild).toBeNull();
+    expect(guest.ownerDevices).not.toHaveBeenCalled();
+  });
 });
 
 describe("本机 Agent 列表后台刷新", () => {
