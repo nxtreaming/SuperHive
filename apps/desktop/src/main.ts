@@ -132,6 +132,7 @@ import {
 } from "./background.js";
 import { isLoopbackOrigin, isTrustedSender, originAnswer, originOf } from "./ipc-guard.js";
 import { devMarkerFor, devRenderer } from "./dev-marker.js";
+import { createDevViteGuard } from "./dev-vite-guard.js";
 import { loginShellEnv, mergePath, mergeProxyEnv } from "./shell-env.js";
 import {
   loadSplashTheme,
@@ -3025,27 +3026,24 @@ function runApp(): void {
         alive: processExists,
       };
       const readRenderer = () => devRenderer(devMarkerFor(PREFERRED_PORT), expected);
-      let renderer = readRenderer();
+      const renderer = readRenderer();
       if (!renderer || serverInfo?.kind !== "connected" || serverInfo.via !== "dev")
         throw new Error("没有找到当前仓库的 Vite 开发服务，请重新运行 pnpm run dev。");
       page = renderer.origin;
+      const guard = createDevViteGuard({
+        page,
+        mainWebContentsId: window.webContents.id,
+        initialRenderer: renderer,
+        readRenderer,
+      });
+      const filter = { urls: [`${page}/*`] };
+      // 开发模式下 Vite 预构建依赖带 immutable 缓存，绕开磁盘缓存避免换代后命中旧 viteId 响应头被拦。
+      window.webContents.session.webRequest.onBeforeSendHeaders(filter, (details, done) => {
+        done(guard.beforeSendHeaders(details));
+      });
       // 只允许本次 Vite 的页面和资源。换代后重新核对标记，防止端口被别的服务接管。
-      window.webContents.session.webRequest.onHeadersReceived((details, done) => {
-        if (originOf(details.url) !== page) return done({});
-        const id =
-          details.responseHeaders?.["x-superhive-vite"]?.[0] ??
-          details.responseHeaders?.["X-SuperHive-Vite"]?.[0];
-        const main = details.resourceType === "mainFrame";
-        if (main || id !== renderer?.viteId) renderer = readRenderer();
-        done({
-          cancel:
-            !renderer ||
-            renderer.origin !== page ||
-            id !== renderer.viteId ||
-            (main &&
-              details.webContentsId === window.webContents.id &&
-              new URL(details.url).pathname !== "/"),
-        });
+      window.webContents.session.webRequest.onHeadersReceived(filter, (details, done) => {
+        done(guard.headersReceived(details));
       });
       console.log(`[superhive-desktop] Vite HMR ${page}, Hive ${origin}`);
     }
