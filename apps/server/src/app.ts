@@ -2730,10 +2730,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       agentAppearanceChanged: (name) => broadcastAppearance(name),
     },
     worktrees: {
-      list: async (roomId) => {
+      list: async (roomId, options) => {
         const workspace = database.getRoom(roomId)?.workspace;
         if (!workspace) return { worktrees: [], autoCleanup: false };
-        const statuses = (await worktrees.list(workspace)).filter(
+        const statuses = (await worktrees.list(workspace, options)).filter(
           (item) => item.worktree.roomId === roomId,
         );
         const batches = worktrees.roomBatches(roomId, statuses);
@@ -2742,6 +2742,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           autoCleanup: worktrees.autoCleanup(roomId),
           cleanupBatch: batches[0] ? { id: batches[0].id, count: batches[0].items.length } : null,
         };
+      },
+      notice: (roomId) => {
+        const workspace = database.getRoom(roomId)?.workspace;
+        if (!workspace) return { worktrees: [], autoCleanup: false, cleanupBatch: null };
+        return { worktrees: [], ...worktrees.roomCleanupNotice(roomId) };
       },
       cleanup: async (roomId, input) => {
         const workspace = database.getRoom(roomId)?.workspace;

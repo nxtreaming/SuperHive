@@ -330,7 +330,14 @@
   position: relative;
   border-radius: var(--radius-lg);
   padding: 8px 32px 8px 10px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
   transition: background var(--duration-fast);
+}
+
+.whiteboard-more {
+  width: 100%;
+  margin-top: 6px;
 }
 
 .whiteboard-entry:hover {

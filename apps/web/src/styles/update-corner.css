@@ -173,11 +173,13 @@
     var(--bg-elevated);
 }
 
-/* 进行中：卡片顶上一道细光来回走，和进度条的流光呼应 */
+/* 进行中：卡片顶上一道细光来回走，用 transform 走合成线程避免满帧重绘 */
 .update-card.has-badge.is-active::before {
   content: "";
   position: absolute;
-  inset: 0 0 auto;
+  top: 0;
+  left: 0;
+  width: 50%;
   height: 2px;
   background: linear-gradient(
     90deg,
@@ -185,8 +187,6 @@
     color-mix(in srgb, var(--card-tone) 80%, transparent),
     transparent
   );
-  background-size: 50% 100%;
-  background-repeat: no-repeat;
   animation: desktop-update-card-glow 2.4s ease-in-out infinite;
 }
 
@@ -256,7 +256,9 @@
   content: "";
   position: absolute;
   inset: 0;
+  border: 2px solid color-mix(in srgb, var(--card-tone) 45%, transparent);
   border-radius: 50%;
+  pointer-events: none;
   animation: desktop-update-pulse 1.8s ease-out infinite;
 }
 
@@ -268,7 +270,9 @@
   content: "";
   position: absolute;
   inset: 0;
+  border: 2px solid color-mix(in srgb, var(--card-tone) 45%, transparent);
   border-radius: 50%;
+  pointer-events: none;
   animation: desktop-update-pulse 0.9s ease-out 0.1s 1 both;
 }
 
@@ -292,11 +296,13 @@
 
 @keyframes desktop-update-pulse {
   0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--card-tone) 45%, transparent);
+    opacity: 0.9;
+    transform: scale(1);
   }
   70%,
   100% {
-    box-shadow: 0 0 0 9px color-mix(in srgb, var(--card-tone) 0%, transparent);
+    opacity: 0;
+    transform: scale(1.56);
   }
 }
 
@@ -311,10 +317,10 @@
 
 @keyframes desktop-update-card-glow {
   from {
-    background-position: -100% 0;
+    transform: translateX(-100%);
   }
   to {
-    background-position: 200% 0;
+    transform: translateX(300%);
   }
 }
 

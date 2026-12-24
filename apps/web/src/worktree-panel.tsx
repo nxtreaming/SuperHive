@@ -68,39 +68,44 @@ export function WorktreePanel({
   const [batch, setBatch] = useState<{ id: string; count: number } | null>();
   const heads = useRef(new Map<string, string | undefined>());
   const refreshVersion = useRef(0);
-  const refresh = useCallback(async () => {
-    const version = ++refreshVersion.current;
-    try {
-      const inventory = await api.worktrees(roomId);
-      const next = inventory.worktrees ?? [];
-      if (version !== refreshVersion.current) return;
-      setRows(next);
-      setAutomatic(inventory.autoCleanup);
-      setBatch(next.some((item) => item.removable) ? inventory.cleanupBatch : null);
-      const previousHeads = heads.current;
-      setSelected((current) =>
-        current.filter((id) =>
-          next.some(
-            (item) =>
-              item.worktree.id === id &&
-              item.removable &&
-              previousHeads.get(id) === item.headCommit,
+  const refresh = useCallback(
+    async (fresh = false) => {
+      const version = ++refreshVersion.current;
+      try {
+        const inventory = fresh
+          ? await api.worktrees(roomId, { fresh: true })
+          : await api.worktrees(roomId);
+        const next = inventory.worktrees ?? [];
+        if (version !== refreshVersion.current) return;
+        setRows(next);
+        setAutomatic(inventory.autoCleanup);
+        setBatch(next.some((item) => item.removable) ? inventory.cleanupBatch : null);
+        const previousHeads = heads.current;
+        setSelected((current) =>
+          current.filter((id) =>
+            next.some(
+              (item) =>
+                item.worktree.id === id &&
+                item.removable &&
+                previousHeads.get(id) === item.headCommit,
+            ),
           ),
-        ),
-      );
-      heads.current = new Map(next.map((item) => [item.worktree.id, item.headCommit]));
-      setError(undefined);
-    } catch (reason) {
-      if (version === refreshVersion.current)
-        setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      if (version === refreshVersion.current) setLoading(false);
-    }
-  }, [api.worktrees, roomId]);
+        );
+        heads.current = new Map(next.map((item) => [item.worktree.id, item.headCommit]));
+        setError(undefined);
+      } catch (reason) {
+        if (version === refreshVersion.current)
+          setError(reason instanceof Error ? reason.message : String(reason));
+      } finally {
+        if (version === refreshVersion.current) setLoading(false);
+      }
+    },
+    [api.worktrees, roomId],
+  );
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => {
-      void refresh();
+      if (!document.hidden) void refresh();
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [refresh]);
@@ -219,7 +224,7 @@ export function WorktreePanel({
       closeLabel={t("关闭任务目录面板")}
       onClose={onClose}
       actions={
-        <IconButton label={t("刷新")} disabled={busy} onClick={() => void refresh()}>
+        <IconButton label={t("刷新")} disabled={busy} onClick={() => void refresh(true)}>
           <svg
             width="15"
             height="15"

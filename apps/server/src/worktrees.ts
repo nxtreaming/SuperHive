@@ -108,8 +108,12 @@ function fileSetKey(names: string[]): string {
   return hash.digest("hex");
 }
 
-/** 列一次任务线时整个仓库只读一遍的东西：所有 checkout、所有分支的提交 */
-type RepositorySnapshot = { checkouts: Checkout[]; tips: Map<string, string> };
+/** 列一次任务线时整个仓库只读一遍的东西：仓库元数据、所有 checkout、所有分支的提交 */
+type RepositorySnapshot = {
+  repository: Repository;
+  checkouts: Checkout[];
+  tips: Map<string, string>;
+};
 type Repository = { repo: string; commonDir: string; target: string };
 
 type RuntimeTask = {
@@ -819,51 +823,119 @@ export class WorktreeManager {
     return this.scanning;
   }
 
+  /**
+   * 轻量查询房间当前可清理批次（仅读 SQLite，不跑 git）：
+   * 供切房、回前台与兜底轮询更新顶栏提醒；批次增删仍由后台 scan() 与 remove() 维护，
+   * 实际执行清理前 remove() 会再次在写锁内校验磁盘状态与 expectedCommit。
+   */
+  roomCleanupNotice(roomId: string): {
+    autoCleanup: boolean;
+    cleanupBatch: { id: string; count: number } | null;
+  } {
+    const cleanableIds = new Set(
+      this.allRecords()
+        .filter(
+          (record) =>
+            record.roomId === roomId &&
+            !this.writes.has(record.id) &&
+            !this.dependencyJobs.has(record.id) &&
+            this.options.activeInvocations(record).length === 0,
+        )
+        .map((record) => record.id),
+    );
+    const batch = this.roomBatches(roomId)
+      .filter((item) => item.state === "available")
+      .map((item) => ({
+        ...item,
+        items: item.items.filter((entry) => cleanableIds.has(entry.id)),
+      }))
+      .find((item) => item.items.length > 0);
+    return {
+      autoCleanup: this.autoCleanup(roomId),
+      cleanupBatch: batch ? { id: batch.id, count: batch.items.length } : null,
+    };
+  }
+
+  private async buildSnapshot(repository: Repository): Promise<RepositorySnapshot> {
+    // 一次读出所有分支的提交和所有 checkout：用来判断缓存是否还对得上，也省掉每条任务线各自的 rev-parse、worktree list
+    const [refs, listed] = await Promise.all([
+      git(repository.repo, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads/"]),
+      checkouts(repository.repo),
+    ]);
+    const tips = new Map(
+      refs
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.split("\0") as [string, string]),
+    );
+    return { repository, checkouts: listed, tips };
+  }
+
   private async scanInner(): Promise<void> {
     const groups = new Map<string, WorktreeCleanupBatch>();
     const statuses: WorktreeStatus[] = [];
+    const recordsByRepo = new Map<string, ManagedWorktree[]>();
     for (const record of this.allRecords()) {
+      let bucket = recordsByRepo.get(record.repo);
+      if (!bucket) recordsByRepo.set(record.repo, (bucket = []));
+      bucket.push(record);
+    }
+    for (const [repoPath, repoRecords] of recordsByRepo) {
       if (this.closed) return;
-      // 后台定时扫描，不在写锁里，也不急：每次都重新检查，不用缓存
-      const status = await this.status(record);
-      statuses.push(status);
-      // 被换了分支的目录：不清理，只在白板上提示房主
-      if (status.branchSwitched) this.markSwitched(record, status.branchSwitched.current);
-      if (
-        status.merged &&
-        status.headCommit &&
-        status.headCommit !== record.baseCommit &&
-        !status.error
-      )
-        this.options.onMerged?.(record, status.headCommit, !status.dirty && !status.untracked);
-      if (!status.removable || !status.headCommit) continue;
-      if (unfinished(record)) {
-        await this.resumeRemoval(record, status.headCommit);
-        continue;
+      let snapshot: RepositorySnapshot | undefined;
+      try {
+        const repository = await worktreeRepository(repoPath);
+        snapshot = await this.buildSnapshot(repository);
+      } catch {
+        // 仓库不可用时退回逐条 status() 产出原始错误
       }
-      const notice = this.options.database
-        .connection()
-        .prepare("SELECT head_commit FROM managed_worktree_notices WHERE worktree_id = ?")
-        .get(record.id) as { head_commit: string } | undefined;
-      if (notice?.head_commit === status.headCommit) continue;
-      const key = `${record.roomId}\0${record.ownerName}`;
-      const automatic = this.autoCleanup(record.roomId);
-      const batch = groups.get(key) ?? {
-        id: randomUUID(),
-        roomId: record.roomId,
-        ownerName: record.ownerName,
-        automatic,
-        state: automatic ? ("queued" as const) : ("available" as const),
-        items: [],
-      };
-      batch.items.push({
-        id: record.id,
-        repo: record.repo,
-        path: record.path,
-        branch: record.branch,
-        headCommit: status.headCommit,
-      });
-      groups.set(key, batch);
+      for (const record of repoRecords) {
+        if (this.closed) return;
+        // 后台定时扫描，不在写锁里，也不急：每次重新核对磁盘状态，但复用同一仓库的 refs / checkouts 快照
+        const status = await this.status(
+          record,
+          snapshot?.repository.target ?? record.target,
+          snapshot,
+        );
+        statuses.push(status);
+        // 被换了分支的目录：不清理，只在白板上提示房主
+        if (status.branchSwitched) this.markSwitched(record, status.branchSwitched.current);
+        if (
+          status.merged &&
+          status.headCommit &&
+          status.headCommit !== record.baseCommit &&
+          !status.error
+        )
+          this.options.onMerged?.(record, status.headCommit, !status.dirty && !status.untracked);
+        if (!status.removable || !status.headCommit) continue;
+        if (unfinished(record)) {
+          await this.resumeRemoval(record, status.headCommit);
+          continue;
+        }
+        const notice = this.options.database
+          .connection()
+          .prepare("SELECT head_commit FROM managed_worktree_notices WHERE worktree_id = ?")
+          .get(record.id) as { head_commit: string } | undefined;
+        if (notice?.head_commit === status.headCommit) continue;
+        const key = `${record.roomId}\0${record.ownerName}`;
+        const automatic = this.autoCleanup(record.roomId);
+        const batch = groups.get(key) ?? {
+          id: randomUUID(),
+          roomId: record.roomId,
+          ownerName: record.ownerName,
+          automatic,
+          state: automatic ? ("queued" as const) : ("available" as const),
+          items: [],
+        };
+        batch.items.push({
+          id: record.id,
+          repo: record.repo,
+          path: record.path,
+          branch: record.branch,
+          headCommit: status.headCommit,
+        });
+        groups.set(key, batch);
+      }
     }
     this.pruneCleanupBatches(statuses);
     for (const batch of groups.values()) {
@@ -1941,7 +2013,11 @@ export class WorktreeManager {
     return operation?.kind;
   }
 
-  private async missingCheckout(record: ManagedWorktree, expectedTarget: string): Promise<boolean> {
+  private async missingCheckout(
+    record: ManagedWorktree,
+    expectedTarget: string,
+    snapshot?: RepositorySnapshot,
+  ): Promise<boolean> {
     const present = await lstat(record.path).then(
       () => true,
       (error: NodeJS.ErrnoException) => {
@@ -1950,7 +2026,10 @@ export class WorktreeManager {
       },
     );
     if (present) return false;
-    const repository = await worktreeRepository(record.repo);
+    const repository =
+      snapshot && snapshot.repository.repo === record.repo
+        ? snapshot.repository
+        : await worktreeRepository(record.repo);
     if (
       repository.repo !== record.repo ||
       repository.commonDir !== record.commonDir ||
@@ -1961,10 +2040,14 @@ export class WorktreeManager {
         "WORKTREE_IDENTITY",
         serverText("error.worktree.identity", { path: record.path }),
       );
-    return (
-      !(await checkouts(record.repo)).some((checkout) => checkout.path === record.path) &&
-      !(await branchExists(record.repo, record.branch))
-    );
+    const hasCheckout = snapshot
+      ? snapshot.checkouts.some((checkout) => checkout.path === record.path)
+      : (await checkouts(record.repo)).some((checkout) => checkout.path === record.path);
+    if (hasCheckout) return false;
+    const hasBranch = snapshot
+      ? snapshot.tips.has(`refs/heads/${record.branch}`)
+      : await branchExists(record.repo, record.branch);
+    return !hasBranch;
   }
 
   private async merged(
@@ -2147,24 +2230,20 @@ export class WorktreeManager {
     // 分支提交是目标的祖先，当且仅当两者的合并基就是分支提交本身：一条命令同时拿到合并基
     const fork = (await git(record.repo, ["merge-base", tip, target])).trim();
     if (fork === tip) return { merged: true, mergeMethod: "ancestor" };
-    const cherry = (await git(record.repo, ["cherry", target, tip]))
+
+    // 一次读取分支提交及其父提交：同时判断分支上是否含合并提交，并拿到需要比对的提交列表
+    const branchLines = (await git(record.repo, ["rev-list", "--parents", `${fork}..${tip}`]))
       .trim()
       .split("\n")
       .filter(Boolean);
-    if (
-      cherry.length > 0 &&
-      cherry.every((line) => line.startsWith("- ")) &&
-      !(await git(record.repo, ["rev-list", "--merges", `${fork}..${tip}`])).trim()
-    ) {
-      return { merged: true, mergeMethod: "patches" };
-    }
-    // squash 合入：分支整体的改动和目标分支上某个提交（沿第一父，最近 500 个）的改动一样。
-    // 先比改了哪些文件（便宜），文件对得上的才算 patch-id：大仓库里合并提交的 diff 动辄几 MB
-    const files = await this.rangeFileSet(record, fork, tip);
-    if (!files) return { merged: false };
-    const history = (
+    const hasBranchMerges = branchLines.some((line) => line.split(" ").length > 2);
+    const branchCommits = branchLines.map((line) => line.split(" ")[0]!);
+
+    // 一次读取目标分支第一父链（最近 500 个）及其父提交，供 patches 与 squash 共同复用
+    const firstParentLines = (
       await git(record.repo, [
         "rev-list",
+        "--parents",
         "--first-parent",
         "--max-count=500",
         `${fork}..${target}`,
@@ -2173,6 +2252,87 @@ export class WorktreeManager {
       .trim()
       .split("\n")
       .filter(Boolean);
+    const history = firstParentLines.map((line) => line.split(" ")[0]!);
+    const targetHasMerges = firstParentLines.some((line) => line.split(" ").length > 2);
+
+    // 1. patches（cherry-pick / rebase 逐提交合入）：
+    // 用已按提交缓存的改动文件集合 + 按需 patch-id 替代每次重算全历史的 `git cherry`，
+    // 多条未合入分支共享同一份 target 提交缓存，避免几十次重复扫描几百个目标提交的完整 diff
+    if (!hasBranchMerges && branchCommits.length > 0 && history.length > 0) {
+      const branchFileSets = await this.perCommit(
+        "files",
+        record,
+        branchCommits,
+        FILE_SET_BATCH,
+        (batch) => this.fileSetBatch(record, batch),
+      );
+      const nonEmptyBranch = branchCommits.filter((revision) => branchFileSets.get(revision));
+      if (nonEmptyBranch.length > 0) {
+        // 目标分支沿第一父链不含合并提交时，非合并提交列表与 history 完全相同，省一次 rev-list
+        const patchTargetCommits = targetHasMerges
+          ? (
+              await git(record.repo, [
+                "rev-list",
+                "--no-merges",
+                "--max-count=500",
+                `${fork}..${target}`,
+              ])
+            )
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+          : history;
+        if (patchTargetCommits.length > 0) {
+          const targetFileSets = await this.perCommit(
+            "files",
+            record,
+            patchTargetCommits,
+            FILE_SET_BATCH,
+            (batch) => this.fileSetBatch(record, batch),
+          );
+          const byFileSet = new Map<string, string[]>();
+          for (const revision of patchTargetCommits) {
+            const key = targetFileSets.get(revision);
+            if (!key) continue;
+            let list = byFileSet.get(key);
+            if (!list) byFileSet.set(key, (list = []));
+            list.push(revision);
+          }
+          if (nonEmptyBranch.every((revision) => byFileSet.has(branchFileSets.get(revision)!))) {
+            const neededTargets = [
+              ...new Set(
+                nonEmptyBranch.flatMap((revision) => byFileSet.get(branchFileSets.get(revision)!)!),
+              ),
+            ];
+            const [branchPatches, targetPatches] = await Promise.all([
+              this.perCommit("patch", record, nonEmptyBranch, PATCH_ID_BATCH, (batch) =>
+                this.patchIdBatch(record, batch),
+              ),
+              this.perCommit("patch", record, neededTargets, PATCH_ID_BATCH, (batch) =>
+                this.patchIdBatch(record, batch),
+              ),
+            ]);
+            const targetPatchSet = new Set(
+              [...targetPatches.values()].filter((value) => value.length > 0),
+            );
+            if (
+              nonEmptyBranch.every((revision) => {
+                const patch = branchPatches.get(revision);
+                return Boolean(patch) && targetPatchSet.has(patch!);
+              })
+            ) {
+              return { merged: true, mergeMethod: "patches" };
+            }
+          }
+        }
+      }
+    }
+
+    // 2. squash 合入：分支整体的改动和目标分支上某个提交（沿第一父，最近 500 个）的改动一样。
+    // 先比改了哪些文件（便宜），文件对得上的才算 patch-id：大仓库里合并提交的 diff 动辄几 MB
+    if (history.length === 0) return { merged: false };
+    const files = await this.rangeFileSet(record, fork, tip);
+    if (!files) return { merged: false };
     const fileSets = await this.perCommit("files", record, history, FILE_SET_BATCH, (batch) =>
       this.fileSetBatch(record, batch),
     );
@@ -2219,7 +2379,7 @@ export class WorktreeManager {
           "WORKTREE_IDENTITY",
           serverText("error.worktree.identity", { path: record.path }),
         );
-      if (await this.missingCheckout(record, expectedTarget))
+      if (await this.missingCheckout(record, expectedTarget, snapshot))
         return {
           worktree: record,
           dirty: false,
@@ -2322,7 +2482,7 @@ export class WorktreeManager {
    * 一次扫 17 条约 110 秒，期间 Agent 开工前选目录全部超时）。读到的可能是写操作进行中的
    * 中间状态，所以正在建/删的一律不算可清理；真正删除时 remove() 会在写锁里重新确认。
    */
-  async list(workspace: string): Promise<WorktreeStatus[]> {
+  async list(workspace: string, options: { fresh?: boolean } = {}): Promise<WorktreeStatus[]> {
     // 同一个目录同时来的请求共用一次仓库识别（rev-parse、worktree list、找默认分支）
     let pending = this.repositoryInflight.get(workspace);
     if (!pending) {
@@ -2338,7 +2498,7 @@ export class WorktreeManager {
     }
     const repository = await pending;
     return slowOps.track("worktrees.list", { repo: repository.repo }, () =>
-      this.sharedList(repository),
+      options.fresh ? this.listIn(repository, true) : this.sharedList(repository),
     );
   }
 
@@ -2381,20 +2541,10 @@ export class WorktreeManager {
     return result;
   }
 
-  private async listIn(repository: Repository): Promise<WorktreeStatus[]> {
+  private async listIn(repository: Repository, fresh = false): Promise<WorktreeStatus[]> {
     const records = this.records(repository.repo);
-    // 一次读出所有分支的提交和所有 checkout：用来判断缓存是否还对得上，也省掉每条任务线各自的 rev-parse、worktree list
-    const [refs, listed] = await Promise.all([
-      git(repository.repo, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads/"]),
-      checkouts(repository.repo),
-    ]);
-    const tips = new Map(
-      refs
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => line.split("\0") as [string, string]),
-    );
-    const snapshot: RepositorySnapshot = { checkouts: listed, tips };
+    const snapshot = await this.buildSnapshot(repository);
+    const { tips } = snapshot;
     const statuses: Array<WorktreeStatus | undefined> = Array.from({ length: records.length });
     let next = 0;
     const worker = async () => {
@@ -2406,7 +2556,13 @@ export class WorktreeManager {
           tips.get(`refs/heads/${record.branch}`) ?? "",
           tips.get(`refs/heads/${repository.target}`) ?? "",
         ].join("\0");
-        statuses[index] = await this.cachedStatus(record, repository.target, fingerprint, snapshot);
+        statuses[index] = await this.cachedStatus(
+          record,
+          repository.target,
+          fingerprint,
+          snapshot,
+          fresh,
+        );
       }
     };
     await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, records.length) }, worker));
@@ -2480,17 +2636,19 @@ export class WorktreeManager {
     expectedTarget: string,
     fingerprint: string,
     snapshot?: RepositorySnapshot,
+    fresh = false,
   ): Promise<WorktreeStatus> {
-    const ttl = this.options.statusCacheMs ?? 15_000;
+    // 分支提交变化会立刻通过 fingerprint 失效，写操作通过 invalidate() 立即失效；
+    // 60s TTL 仅缓冲未提交文件状态，且以完成时间计，避免耗时较长的冷扫描未返回就先过期
+    const ttl = this.options.statusCacheMs ?? 60_000;
     const cached = this.statusCache.get(record.id);
-    if (cached && cached.fingerprint === fingerprint && Date.now() - cached.at < ttl)
+    if (!fresh && cached && cached.fingerprint === fingerprint && Date.now() - cached.at < ttl)
       return this.live(cached.status, record);
     // 同一时刻几个人同时打开列表：同一条任务线只检查一次，大家共用结果
     const key = `${record.id}\0${fingerprint}`;
     const pending = this.statusInflight.get(key);
     if (pending) return this.live(await pending, record);
     const epoch = this.statusEpochs.get(record.id) ?? 0;
-    const started = Date.now();
     const running = this.status(record, expectedTarget, snapshot);
     this.statusInflight.set(key, running);
     try {
@@ -2501,7 +2659,7 @@ export class WorktreeManager {
         (this.statusEpochs.get(record.id) ?? 0) === epoch &&
         !this.writes.has(record.id)
       )
-        this.statusCache.set(record.id, { status, at: started, fingerprint });
+        this.statusCache.set(record.id, { status, at: Date.now(), fingerprint });
       return this.live(status, record);
     } finally {
       if (this.statusInflight.get(key) === running) this.statusInflight.delete(key);

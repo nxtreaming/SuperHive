@@ -199,7 +199,8 @@ export type LocalRoomActions = {
     agentAppearanceChanged?(name: string): void;
   };
   worktrees?: {
-    list: (roomId: string) => Promise<unknown>;
+    list: (roomId: string, options?: { fresh?: boolean }) => Promise<unknown>;
+    notice?: (roomId: string) => unknown;
     cleanup: (
       roomId: string,
       input: { items: Array<{ id: string; headCommit: string }>; deleteBranch: boolean },
@@ -593,13 +594,17 @@ export function registerLocalAgentRoutes(
     throw error;
   }
 
-  app.get<{ Params: { roomId: string } }>(
+  app.get<{ Params: { roomId: string }; Querystring: { notice?: string; fresh?: string } }>(
     "/api/local/worktrees/:roomId",
     async (request, reply) => {
       if (!authorize(request, reply)) return reply;
       if (!rooms.worktrees) return reply.code(404).send({ error: "Worktrees unavailable" });
       try {
-        return await rooms.worktrees.list(request.params.roomId);
+        if (request.query.notice === "1" && rooms.worktrees.notice)
+          return rooms.worktrees.notice(request.params.roomId);
+        return await rooms.worktrees.list(request.params.roomId, {
+          fresh: request.query.fresh === "1",
+        });
       } catch (error) {
         return reply
           .code(409)

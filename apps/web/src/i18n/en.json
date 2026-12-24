@@ -4444,5 +4444,6 @@
   "在「{0}」{1} · 点击跳过去": "{1} in \"{0}\" · Click to jump",
   "在「{0}」{1} 等 {2} 条 · 点击跳过去": "{1} in \"{0}\" ({2} total) · Click to jump",
   "已安排：{0} 在「{1}」的任务做完就换新会话。": "Scheduled: {0} switches to a new session in \"{1}\" once its current tasks finish.",
-  "已给 {0} 在「{1}」换新会话，下一轮从新会话开始。": "{0} now starts a new session in \"{1}\" on its next turn."
+  "已给 {0} 在「{1}」换新会话，下一轮从新会话开始。": "{0} now starts a new session in \"{1}\" on its next turn.",
+  "显示更多（还有 {0} 条）": "Show more ({0} remaining)"
 }

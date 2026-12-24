@@ -1974,6 +1974,37 @@ describe("managed worktrees", () => {
       manager.discard(repo, { path: worktree.path, expectedCommit: status!.headCommit!, by: "x" }),
     ).rejects.toMatchObject({ code: "WORKTREE_UNSAFE" });
   });
+
+  it("reads cleanup notices from SQLite without spawning git and refreshes cache when fresh=true", async () => {
+    const { worktree } = await create();
+    await change(worktree);
+    await git(repo, "merge", "--ff-only", worktree.branch);
+    await manager.scan();
+    const notice = manager.roomCleanupNotice("general");
+    expect(notice).toMatchObject({
+      autoCleanup: false,
+      cleanupBatch: { id: expect.any(String), count: 1 },
+    });
+    // 默认 list 命中缓存；磁盘新增未跟踪文件后，fresh=true 立即绕过缓存反映最新状态
+    expect((await manager.list(repo))[0]?.untracked).toBe(false);
+    writeFileSync(path.join(worktree.path, "fresh-untracked.txt"), "hello\n");
+    expect((await manager.list(repo))[0]?.untracked).toBe(false);
+    expect((await manager.list(repo, { fresh: true }))[0]?.untracked).toBe(true);
+  });
+
+  it("shares target file-set cache across multiple unmerged branches and ignores empty commits", async () => {
+    const first = await manager.create(repo, agent, "Alice", [randomUUID()], { slug: "branch-a" });
+    const second = await manager.create(repo, agent, "Alice", [randomUUID()], { slug: "branch-b" });
+    await change(first.worktree, "first.txt", "branch-a\n");
+    await git(second.worktree.path, "commit", "--allow-empty", "-m", "empty commit");
+    writeFileSync(path.join(repo, "main-only.txt"), "main\n");
+    await git(repo, "add", "main-only.txt");
+    await git(repo, "commit", "-m", "main change");
+
+    const statuses = await manager.list(repo);
+    expect(statuses.find((s) => s.worktree.id === first.worktree.id)?.merged).toBe(false);
+    expect(statuses.find((s) => s.worktree.id === second.worktree.id)?.merged).toBe(false);
+  });
 });
 
 describe("screenshotArtifact", () => {

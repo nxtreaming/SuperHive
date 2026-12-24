@@ -808,8 +808,10 @@ export function App({
     let cancelled = false;
     const refresh = () => {
       const version = worktreeNoticeVersion.current;
+      // 仅向 Server 读取当前房间已登记的可清理批次（?notice=1 只查 SQLite、不拉起 git）；
+      // 新的可清理批次和过期变更由后台 scan() 实时推送 worktree.cleanup
       void local
-        .worktrees(currentRoomId)
+        .worktrees(currentRoomId, { notice: true })
         .then((inventory) => {
           if (cancelled || version !== worktreeNoticeVersion.current) return;
           setWorktreeNotices((current) => {
@@ -826,9 +828,6 @@ export function App({
         .catch(() => undefined);
     };
     refresh();
-    // 新的清理批次 Server 会推 worktree.cleanup，这里只是兜底核对数量。每次核对都要 Server 把这个房间的
-    // 任务线全用 git 查一遍（几十条就是几百个 git 子进程），15 秒一次会让 Server 主线程隔一会就卡一下、
-    // 发消息要等；改成 60 秒一次，页面在后台时不查，切回来补查一次
     const timer = window.setInterval(() => {
       if (!document.hidden) refresh();
     }, WORKTREE_NOTICE_POLL_MS);

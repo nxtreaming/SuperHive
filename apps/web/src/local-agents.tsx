@@ -118,7 +118,10 @@ export type RemoteJoinRequest = {
 };
 
 export type LocalAgentsState = {
-  worktrees(roomId: string): Promise<{
+  worktrees(
+    roomId: string,
+    options?: { notice?: boolean; fresh?: boolean },
+  ): Promise<{
     worktrees: WorktreeStatus[];
     autoCleanup: boolean;
     cleanupBatch?: { id: string; count: number } | null;
@@ -703,8 +706,9 @@ export function useLocalAgents(
   );
 
   const worktrees = useCallback(
-    async (roomId: string) => {
-      const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}`);
+    async (roomId: string, options?: { notice?: boolean; fresh?: boolean }) => {
+      const query = options?.notice ? "?notice=1" : options?.fresh ? "?fresh=1" : "";
+      const response = await request(`/api/local/worktrees/${encodeURIComponent(roomId)}${query}`);
       return response.json();
     },
     [request],

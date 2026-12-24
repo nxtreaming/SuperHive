@@ -34,7 +34,16 @@ const row = (id: string, removable: boolean): WorktreeStatus => ({
 });
 const api = (canManage = true) => ({
   canManage,
-  worktrees: vi.fn(async () => ({
+  worktrees: vi.fn<
+    (
+      roomId: string,
+      options?: { fresh?: boolean; notice?: boolean },
+    ) => Promise<{
+      worktrees: WorktreeStatus[];
+      autoCleanup: boolean;
+      cleanupBatch: { id: string; count: number } | null;
+    }>
+  >(async () => ({
     worktrees: [row("clean", true), row("dirty", false)],
     autoCleanup: false,
     cleanupBatch: null as { id: string; count: number } | null,
@@ -411,5 +420,14 @@ describe("WorktreePanel", () => {
     await screen.findByText("分支在你确认后又有了新提交");
     expect(screen.queryByText("确认丢弃 feat/rebased？")).toBeNull();
     expect(screen.getByText("feat/rebased")).toBeTruthy();
+  });
+
+  it("requests a fresh worktree scan only when clicking manual refresh", async () => {
+    const client = api();
+    render(<WorktreePanel roomId="general" api={client} onClose={() => undefined} />);
+    await screen.findByText("feat/clean");
+    expect(client.worktrees).toHaveBeenCalledWith("general");
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(client.worktrees).toHaveBeenCalledWith("general", { fresh: true }));
   });
 });

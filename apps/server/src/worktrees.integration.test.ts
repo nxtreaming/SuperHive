@@ -1364,6 +1364,17 @@ describe("worktree MCP permissions and bindings", () => {
     expect(helper.events.some((event) => event.type === "worktree.cleanup")).toBe(false);
     const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
     const ownerHeaders = { "x-hive-owner": session.ownerToken };
+    const lightweight = await app.inject({
+      method: "GET",
+      url: "/api/local/worktrees/general?notice=1",
+      headers: ownerHeaders,
+    });
+    expect(lightweight.statusCode).toBe(200);
+    expect(lightweight.json()).toMatchObject({
+      worktrees: [],
+      autoCleanup: false,
+      cleanupBatch: { id: notice.batchId, count: 1 },
+    });
     const inventory = await app.inject({
       method: "GET",
       url: "/api/local/worktrees/general",

@@ -4,15 +4,6 @@
  * 下面的字段、列表都放在一个圆角框里，行和行之间一条细线。
  */
 
-/* 灰条上扫过的那道亮光 */
-:root {
-  --runtime-shimmer: rgb(255 255 255 / 0.65);
-}
-
-:root[data-theme="dark"] {
-  --runtime-shimmer: rgb(255 255 255 / 0.07);
-}
-
 /* ---------- 详情页头：返回、名字、版本、改的是哪 ---------- */
 .runtime-detail {
   display: flex;
@@ -955,33 +946,21 @@
   width: 70%;
 }
 
-/* 灰条从左往右扫过一道亮光：一眼看出「还在读」 */
+/* 灰条缓慢呼吸：仅用 opacity 走合成线程，一眼看出「还在读」且不触发满帧重绘 */
 .runtime-skeleton span,
 .runtime-provider-skeleton span {
-  background:
-    linear-gradient(
-        90deg,
-        transparent 0%,
-        var(--runtime-shimmer) 40%,
-        var(--runtime-shimmer) 60%,
-        transparent 100%
-      )
-      0 0 / 200% 100% no-repeat,
-    var(--border);
+  background: var(--border);
   animation: runtime-shimmer 1.4s ease-in-out infinite;
 }
 
 @keyframes runtime-shimmer {
-  from {
-    background-position:
-      150% 0,
-      0 0;
+  0%,
+  100% {
+    opacity: 0.45;
   }
 
-  to {
-    background-position:
-      -50% 0,
-      0 0;
+  50% {
+    opacity: 1;
   }
 }
 
