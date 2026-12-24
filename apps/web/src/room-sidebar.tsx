@@ -455,6 +455,13 @@ export function RoomSidebar({
             role="group"
             aria-label={t("已置顶")}
           >
+            <div className="room-pinned-heading" aria-hidden="true">
+              <span className="room-pinned-heading-icon">
+                <PinGlyph />
+              </span>
+              <span>{t("已置顶")}</span>
+              <span className="panel-meta">{sidebarRooms.pinned.length}</span>
+            </div>
             {sidebarRooms.pinned.map((entry, index) => renderEntry(entry, index, true))}
           </div>
         )}
@@ -804,7 +811,6 @@ function RoomGroupSection({
               <span className="room-group-name">{label}</span>
               <span className="panel-meta">{rooms.length}</span>
             </span>
-            {pinned && <PinGlyph />}
             {parts.length > 0 && (
               // 名字里已经念过这些数，标记本身不再给读屏；鼠标停上去看说明，和房间行一样
               <span className="room-group-status" aria-hidden="true">

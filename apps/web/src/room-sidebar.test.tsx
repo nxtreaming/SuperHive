@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { createRef, useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1078,9 +1080,11 @@ describe("sidebar 整组置顶的飞书组", () => {
       "pinned-feishu",
       "autoclaw",
     ]);
-    // 组头带图钉、写明能拖
+    // 置顶区标题统一带纤细图钉，整组置顶的组头不再重复挂图钉，仍保留快捷键与可拖提示
+    const pinnedGroup = screen.getByRole("group", { name: "已置顶" });
+    expect(pinnedGroup.querySelector(".room-pinned-heading .room-item-pin")).not.toBeNull();
     const toggle = within(groups[0]!).getByRole("button", { name: /^飞书，2 个房间/ });
-    expect(toggle.querySelector(".room-item-pin")).not.toBeNull();
+    expect(toggle.querySelector(".room-item-pin")).toBeNull();
     expect(toggle.getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
     expect(groups[0]!.classList.contains("pinned")).toBe(true);
   });
@@ -1322,5 +1326,88 @@ describe("sidebar 里别人的房间", () => {
     ).toBe("2");
     expect(document.querySelector(".remote-servers")).toBeNull();
     expect(document.querySelector(".remote-room")).toBeNull();
+  });
+});
+
+describe("侧栏房间行布局与置顶视觉（#25805）", () => {
+  const shellCss = readFileSync(path.join(import.meta.dirname, "styles/shell.css"), "utf8");
+  const sessionsCss = readFileSync(
+    path.join(import.meta.dirname, "styles/room-sessions.css"),
+    "utf8",
+  );
+
+  it("置顶区渲染轻标题与线性图钉，无置顶房间时不渲染标题", () => {
+    const { container, rerender } = render(
+      <RoomSidebar
+        {...props({
+          renderRoomItem: (item) => (
+            <div key={item.id} className="room-item" data-room={item.id}>
+              # {item.name}
+            </div>
+          ),
+          sidebarRooms: {
+            pinned: [
+              { kind: "room", id: "build", room: room("build", { pinned: 0 }) },
+              { kind: "room", id: "zwork", room: room("zwork", { pinned: 1 }) },
+            ],
+            others: [{ kind: "room", id: "docs", room: room("docs") }],
+          },
+        })}
+      />,
+    );
+    const pinnedGroup = screen.getByRole("group", { name: "已置顶" });
+    const heading = pinnedGroup.querySelector(".room-pinned-heading");
+    expect(heading?.textContent).toContain("已置顶");
+    expect(heading?.querySelector(".panel-meta")?.textContent).toBe("2");
+    const pinSvg = heading?.querySelector<SVGSVGElement>("svg.room-item-pin");
+    expect(pinSvg).not.toBeNull();
+    expect(pinSvg?.getAttribute("fill")).toBe("none");
+    expect(pinSvg?.getAttribute("stroke")).toBe("currentColor");
+
+    rerender(
+      <RoomSidebar
+        {...props({
+          renderRoomItem: (item) => (
+            <div key={item.id} className="room-item" data-room={item.id}>
+              # {item.name}
+            </div>
+          ),
+          sidebarRooms: {
+            pinned: [],
+            others: [{ kind: "room", id: "docs", room: room("docs") }],
+          },
+        })}
+      />,
+    );
+    expect(container.querySelector(".room-pinned-heading")).toBeNull();
+  });
+
+  it("操作按钮组默认绝对定位隐藏不占位，悬停或键盘聚焦才显现；触屏隐藏动作组只留「⋯」", () => {
+    expect(shellCss).toMatch(
+      /\.room-item-actions\s*\{[^}]*position:\s*absolute;[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/,
+    );
+    expect(shellCss).toMatch(
+      /\.room-item-row:is\(:hover,\s*:has\(:focus-visible\)\)\s*\.room-item-actions\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/,
+    );
+    // 禁止把齿轮放回文档流占死宽
+    expect(sessionsCss).not.toMatch(/\.room-item-manage\s*\{[^}]*position:\s*static/);
+    // 触屏下隐藏桌面动作组，避免满屏 + 和齿轮
+    const touchIdx = shellCss.indexOf("@media (hover: none) {\n  .room-item .btn.room-item-more");
+    expect(touchIdx).toBeGreaterThan(-1);
+    const touchSlice = shellCss.slice(touchIdx, touchIdx + 600);
+    expect(touchSlice).toMatch(/\.room-item\s+\.room-item-actions\s*\{[^}]*display:\s*none;/);
+  });
+
+  it("飞书组头、已置顶标题、带子会话与普通房间共用左侧 20px 垂直基准线（#25819）", () => {
+    expect(shellCss).toMatch(/\.room-pinned-heading-icon\s*\{[^}]*width:\s*20px;/);
+    expect(shellCss).toMatch(/\.room-group-chevron\s*\{[^}]*width:\s*20px;/);
+    expect(shellCss).toMatch(/\.room-drag-handle\s*\{[^}]*width:\s*20px;/);
+    expect(shellCss).toMatch(/\.room-item-main\s*\{[^}]*padding:\s*0\s+10px\s+0\s+20px;/);
+    expect(sessionsCss).toMatch(
+      /\.room-item\s+\.btn\.session-expand\s*\{[^}]*--btn-height:\s*20px;/,
+    );
+    expect(sessionsCss).toMatch(
+      /\.room-item-row:has\(\.session-expand\)\s+\.room-item-main\s*\{[^}]*padding-left:\s*0;/,
+    );
   });
 });

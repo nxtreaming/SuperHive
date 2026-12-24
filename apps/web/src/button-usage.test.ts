@@ -38,7 +38,6 @@ const RAW_BUTTON_CLASSES = new Set([
   // 房间会话列表行、顶栏标题
   "session-row",
   "session-trigger",
-  "room-item-manage",
   "worktree-switcher-row",
   "workspace-tree-row",
   "workspace-commit",

@@ -1,38 +1,37 @@
-.room-item .btn.session-add,
+/* 展开箭头占据左侧 20px 轨道，使有/无子会话的房间「#」严格对齐同一垂线 */
 .room-item .btn.session-expand {
+  --btn-height: 20px;
   flex: none;
 }
-.room-item .btn.session-expand {
-  margin-left: 6px;
+.session-expand svg {
+  width: 12px;
+  height: 12px;
+  transition: transform var(--duration-fast);
 }
 .session-expand[aria-expanded="false"] svg {
   transform: rotate(-90deg);
 }
-.room-item:has(.session-expand) .room-item-main {
-  padding-left: 2px;
+.room-item-row:has(.session-expand) .room-item-main {
+  padding-left: 0;
 }
-.room-item:has(.session-add) .room-item-manage {
-  position: static;
-  transform: none;
-  flex: none;
-}
-.room-item:has(.session-add):has(.room-item-manage):is(:hover, :has(:focus-visible))
-  .room-item-main {
-  padding-right: 4px;
-}
-.room-item:has(.session-add) .room-item-main {
-  padding-right: 4px;
+@media (hover: none) {
+  .room-item .btn.session-expand {
+    --btn-height: 24px;
+  }
+  .room-item-row:has(.room-drag-handle) .btn.session-expand {
+    margin-left: 16px;
+  }
 }
 .session-branch {
   position: relative;
-  padding: 2px 0 4px 32px;
+  padding: 2px 0 4px 20px;
 }
-/* 缩进也属于会话列表，空白处右击不能落在父房间上。 */
+/* 缩进也属于会话列表，空白处右击不能落在父房间上；连接线对齐上方展开箭头中心 */
 .session-branch::before {
   content: "";
   position: absolute;
-  inset: 2px auto 4px 24px;
-  border-left: 1px solid var(--border-heavy);
+  inset: 2px auto 6px 9.5px;
+  border-left: 1px solid var(--border);
 }
 .session-row,
 .session-trigger {
@@ -133,15 +132,62 @@
   font-size: var(--text-base);
 }
 .session-branch .session-entry {
+  position: relative;
   gap: 2px;
   padding: 0;
 }
 .session-branch .session-row {
   min-height: 28px;
   padding-block: 3px;
+  transition: padding-right var(--duration-fast) var(--ease-out);
 }
 .session-entry .session-more {
   flex: none;
+}
+/* 侧栏子会话行的「⋯」与父房间动作一致：桌面默认隐藏不占位，悬停、键盘聚焦或菜单展开时显现 */
+.session-branch .btn.btn-sm.session-more {
+  --btn-height: 22px;
+}
+.session-branch .session-more {
+  position: absolute;
+  inset-block: 0;
+  right: 4px;
+  margin-block: auto;
+  opacity: 0;
+  pointer-events: none;
+}
+.session-branch
+  .session-entry:is(:hover, :has(:focus-visible), :has([aria-expanded="true"]))
+  .session-more {
+  opacity: 1;
+  pointer-events: auto;
+}
+.session-branch
+  .session-entry:has(.session-more):is(:hover, :has(:focus-visible), :has([aria-expanded="true"]))
+  .session-row {
+  padding-right: 28px;
+}
+@media (hover: none) {
+  .session-branch .btn.btn-sm.session-more {
+    --btn-height: 28px;
+  }
+  .session-branch .session-more {
+    position: static;
+    margin-block: 0;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .session-branch
+    .session-entry:has(.session-more):is(:hover, :has(:focus-visible), :has([aria-expanded="true"]))
+    .session-row {
+    padding-right: 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-expand svg,
+  .session-branch .session-row {
+    transition: none;
+  }
 }
 
 .session-dialog .app-dialog-toolbar {
@@ -179,22 +225,8 @@
     padding-inline: 4px;
   }
 }
-.room-item:has(.session-branch) {
-  flex-wrap: wrap;
-}
 .room-item:has(.session-branch) .session-branch {
   min-width: 0;
-  flex: 0 0 100%;
-}
-.room-item:has(.session-branch) .room-drag-handle {
-  top: 18px;
-}
-.room-item:has(.session-branch):hover {
-  background: transparent;
-}
-.room-item:has(.session-branch) .room-item-main:hover {
-  background: var(--bg-hover);
-  border-radius: var(--radius-sm);
 }
 
 /* 长会话名只占一行。WebKit 不会给 textarea 的提示加省略号，末尾淡出。 */

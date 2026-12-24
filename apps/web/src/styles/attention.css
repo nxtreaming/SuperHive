@@ -2,12 +2,12 @@
 
 /* 做完了你还没看：绿底的勾，多条时勾后面跟条数。能点（跳到那条回复），鼠标移上去底色加深 */
 .room-task.done {
-  min-width: 16px;
-  height: 16px;
+  min-width: 18px;
+  height: 18px;
   justify-content: center;
   gap: 2px;
   border-radius: var(--radius-pill);
-  padding: 0 4px;
+  padding: 0 5px;
   background: var(--success-soft);
   color: var(--success);
   cursor: pointer;
@@ -16,7 +16,7 @@
 
 .room-task.done svg {
   flex: 0 0 auto;
-  stroke-width: 3;
+  stroke-width: 2.5;
 }
 
 .room-task.done:hover {

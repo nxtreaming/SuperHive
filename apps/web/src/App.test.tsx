@@ -2556,11 +2556,14 @@ describe("App mention autocomplete", () => {
     expect(names()).toEqual(["# general", "# frontend"]);
     const pinnedGroup = within(roomsPanel).getByRole("group", { name: "已置顶" });
     expect(within(pinnedGroup).getByText("# general")).toBeTruthy();
-    expect(pinnedGroup.querySelector(".room-item-pin")).toBeTruthy();
+    expect(pinnedGroup.querySelector(".room-pinned-heading .room-item-pin")).toBeTruthy();
+    // 置顶图钉统一放在「已置顶」分组头，单个房间行右侧不再重复挂图钉
+    expect(pinnedGroup.querySelector(".room-item-main .room-item-pin")).toBeNull();
     await waitFor(() => expect(roomPins.requests).toEqual([["general"]]));
 
     fireEvent.contextMenu(within(roomsPanel).getByText("# general"), { clientX: 40, clientY: 80 });
     roomMenu = screen.getByRole("menu", { name: "# general" });
+    expect(within(roomMenu).getByRole("menuitem", { name: "新建子会话" })).toBeTruthy();
     expect(within(roomMenu).getByRole("menuitem", { name: /上移/ })).toBeTruthy();
     fireEvent.click(within(roomMenu).getByRole("menuitem", { name: "取消置顶" }));
     expect(names()).toEqual(["# frontend", "# general"]);

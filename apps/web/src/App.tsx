@@ -162,7 +162,7 @@ import { RemoteRoomHost } from "./remote-room-host";
 import { BrowserNotificationPermission, browserNotificationPermission } from "./browser-notify";
 import { systemNoticeSource } from "./system-notify";
 import { AgentAccessMode, AgentSetupStep } from "./agent-setup";
-import { DragDotsGlyph, PinGlyph, Icon } from "./app-icons";
+import { DragDotsGlyph, Icon } from "./app-icons";
 import {
   UnseenDoneMark,
   isUnseenDoneClick,
@@ -2696,7 +2696,7 @@ export function App({
   }
 
   /** 房间右键：打开、复制链接 / ID、标为已读、调整顺序、管理 */
-  /** 侧栏里的一个房间：置顶的带图钉、可以拖动排序；其余的按活跃度排，不能拖 */
+  /** 侧栏里的一个房间：置顶的放进「已置顶」区块并可拖动排序；其余的按活跃度排，不能拖 */
   function renderRoomItem(room: RoomSummary, index: number, pinned: boolean) {
     const placement = pinned ? roomReorder.itemStyle(room.id, index) : undefined;
     const reorderProps = pinned ? roomReorder.itemProps(room.id) : undefined;
@@ -2704,6 +2704,14 @@ export function App({
     const hasSessions = !room.archivedAt && !!room.sessions?.length;
     const expanded = hasSessions && (expandedSessions[room.id] ?? room.id === viewingRoomId);
     const active = room.id === viewingRoomId && !expanded && !sessionId;
+    const hasStatus = Boolean(
+      room.archivedAt ||
+      status.running > 0 ||
+      status.attention > 0 ||
+      status.unseenDone > 0 ||
+      status.unread,
+    );
+    const hasActions = !room.archivedAt || isOwner;
     return (
       <div
         key={room.id}
@@ -2712,7 +2720,9 @@ export function App({
         onPointerDown={(event) => {
           if (
             isPortalBubble(event) ||
-            (event.target as Element).closest(".session-branch,.session-expand,.session-add")
+            (event.target as Element).closest(
+              ".session-branch,.session-expand,.room-item-actions,.room-item-more",
+            )
           )
             return;
           reorderProps?.onPointerDown(event);
@@ -2722,152 +2732,158 @@ export function App({
         style={placement?.style}
         className={`room-item ${pinned ? "pinned" : ""} ${active ? "active" : ""} ${room.archivedAt ? "archived" : ""} ${placement?.dragging ? "dragging" : ""}`}
       >
-        {pinned && (
-          <span className="room-drag-handle" aria-hidden="true" data-no-long-press="">
-            <DragDotsGlyph />
-          </span>
-        )}
-        {hasSessions && (
-          <IconButton
-            size="sm"
-            className="session-expand"
-            label={
-              expanded
-                ? t("收起 {0} 的会话", { 0: room.name })
-                : t("展开 {0} 的会话", { 0: room.name })
-            }
-            aria-expanded={expanded}
-            onClick={() => setExpandedSessions((current) => ({ ...current, [room.id]: !expanded }))}
-          >
-            <SessionChevron />
-          </IconButton>
-        )}
-        <Tooltip
-          title={room.name}
-          content={[
-            !room.archivedAt && t("{0} 在线", { 0: room.onlineCount }),
-            room.branch &&
-              t("工作区 {0} 当前分支：{1}", { 0: room.workspace ?? "", 1: room.branch }),
-            pinned && t("已置顶，拖动可调整顺序（Alt + ↑/↓ 也可以）"),
-          ]
-            .filter(Boolean)
-            .join(" · ")}
-        >
-          <Pressable
-            className="room-item-main"
-            aria-current={active}
-            {...(pinned ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" } : {})}
-            onClick={(event) => {
-              // 点的是 ✓：跳到这个房间最早那条没看的回复；点别处照旧只切房间
-              if (status.unseenDone > 0 && !status.attention && isUnseenDoneClick(event)) {
-                openUnseenDone([room.id]);
-                return;
-              }
-              // 再选当前房间时不会触发切房，抽屉也要关上并还回焦点。
-              if (mobilePanel === "rooms") closeMobilePanel();
-              selectSession(room.id, "main");
-            }}
-          >
-            <span className="room-item-label">
-              <span className="room-item-title">
-                <span className="room-item-name"># {room.name}</span>
-                {room.imGroups && <RoomFeishuTag count={room.imGroups} />}
-              </span>
+        <div className="room-item-row">
+          {pinned && (
+            <span className="room-drag-handle" aria-hidden="true" data-no-long-press="">
+              <DragDotsGlyph />
             </span>
-            {pinned && <PinGlyph />}
-            {room.archivedAt && <span className="room-item-meta">{t("已归档")}</span>}
-            {(() => {
-              const tasks = { inFlight: status.running, attention: status.attention };
-              const unseenDone = status.unseenDone;
-              if (room.archivedAt) return null;
-              // 有任务在跑就一直转圈；失败、等人回答的计数或做完未看的 ✓ 排在它旁边，不把转圈挤掉
-              return (
-                <>
-                  {tasks.inFlight > 0 && (
-                    <Tooltip content={t("{0} 个任务进行中", { 0: tasks.inFlight })}>
+          )}
+          {hasSessions && (
+            <IconButton
+              size="sm"
+              className="session-expand"
+              label={
+                expanded
+                  ? t("收起 {0} 的会话", { 0: room.name })
+                  : t("展开 {0} 的会话", { 0: room.name })
+              }
+              aria-expanded={expanded}
+              onClick={() =>
+                setExpandedSessions((current) => ({ ...current, [room.id]: !expanded }))
+              }
+            >
+              <SessionChevron />
+            </IconButton>
+          )}
+          <Tooltip
+            title={room.name}
+            content={[
+              !room.archivedAt && t("{0} 在线", { 0: room.onlineCount }),
+              room.branch &&
+                t("工作区 {0} 当前分支：{1}", { 0: room.workspace ?? "", 1: room.branch }),
+              pinned && t("已置顶，拖动可调整顺序（Alt + ↑/↓ 也可以）"),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          >
+            <Pressable
+              className="room-item-main"
+              aria-current={active}
+              {...(pinned ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" } : {})}
+              onClick={(event) => {
+                // 点的是 ✓：跳到这个房间最早那条没看的回复；点别处照旧只切房间
+                if (status.unseenDone > 0 && !status.attention && isUnseenDoneClick(event)) {
+                  openUnseenDone([room.id]);
+                  return;
+                }
+                // 再选当前房间时不会触发切房，抽屉也要关上并还回焦点。
+                if (mobilePanel === "rooms") closeMobilePanel();
+                selectSession(room.id, "main");
+              }}
+            >
+              <span className="room-item-label">
+                <span className="room-item-title">
+                  <span className="room-item-name"># {room.name}</span>
+                  {room.imGroups && <RoomFeishuTag count={room.imGroups} />}
+                </span>
+              </span>
+              {hasStatus && (
+                <span className="room-item-status">
+                  {room.archivedAt && <span className="room-item-meta">{t("已归档")}</span>}
+                  {!room.archivedAt && status.running > 0 && (
+                    <Tooltip content={t("{0} 个任务进行中", { 0: status.running })}>
                       <span
                         className="room-task running"
                         role="img"
                         aria-label={t("# {0}：{1} 个任务进行中", {
                           0: room.name,
-                          1: tasks.inFlight,
+                          1: status.running,
                         })}
                       >
                         <span className="room-task-spinner" aria-hidden="true" />
-                        {tasks.inFlight > 1 && tasks.inFlight}
+                        {status.running > 1 && status.running}
                       </span>
                     </Tooltip>
                   )}
-                  {tasks.attention > 0 ? (
-                    <Tooltip content={t("{0} 个任务需要处理", { 0: tasks.attention })}>
+                  {!room.archivedAt && status.attention > 0 ? (
+                    <Tooltip content={t("{0} 个任务需要处理", { 0: status.attention })}>
                       <span
                         className="room-task attention"
                         role="img"
                         aria-label={t("# {0}：{1} 个任务需要处理", {
                           0: room.name,
-                          1: tasks.attention,
+                          1: status.attention,
                         })}
                       >
-                        {tasks.attention}
+                        {status.attention}
                       </span>
                     </Tooltip>
                   ) : (
-                    unseenDone > 0 && (
+                    !room.archivedAt &&
+                    status.unseenDone > 0 && (
                       <Tooltip
                         title={unseenDoneTitle(status.unseenAgents ?? [])}
-                        content={unseenDoneHint(unseenDone)}
+                        content={unseenDoneHint(status.unseenDone)}
                       >
                         <UnseenDoneMark
-                          count={unseenDone}
+                          count={status.unseenDone}
                           label={t("# {0}：{1} 个任务做完了，还没看", {
                             0: room.name,
-                            1: unseenDone,
+                            1: status.unseenDone,
                           })}
                         />
                       </Tooltip>
                     )
                   )}
-                </>
-              );
-            })()}
-            {status.unread && (
-              <span className="room-unread" aria-label={t("# {0} 有未读消息", { 0: room.name })} />
-            )}
-          </Pressable>
-        </Tooltip>
-        {!room.archivedAt && (
+                  {status.unread && (
+                    <span
+                      className="room-unread"
+                      aria-label={t("# {0} 有未读消息", { 0: room.name })}
+                    />
+                  )}
+                </span>
+              )}
+            </Pressable>
+          </Tooltip>
+          {hasActions && (
+            <div className="room-item-actions" data-no-long-press="">
+              {!room.archivedAt && (
+                <IconButton
+                  size="sm"
+                  className="session-add"
+                  label={t("在 {0} 新建子会话", { 0: room.name })}
+                  aria-haspopup="dialog"
+                  onClick={(event) =>
+                    setSessionPanel({ roomId: room.id, create: true, trigger: event.currentTarget })
+                  }
+                >
+                  <Icon name="plus" size={14} />
+                </IconButton>
+              )}
+              {isOwner && (
+                <IconButton
+                  size="sm"
+                  className="room-item-manage"
+                  label={t("管理房间 {0}", { 0: room.name })}
+                  aria-haspopup="dialog"
+                  onClick={(event) => openRoomDialog({ mode: "manage", room }, event.currentTarget)}
+                >
+                  <Icon name="settings" size={14} />
+                </IconButton>
+              )}
+            </div>
+          )}
+          {/* 触屏没有右键和悬停：给一个看得见的入口打开同一份房间菜单（里面有「新建子会话」和「管理房间…」） */}
           <IconButton
-            size="sm"
-            className="session-add"
-            label={t("在 {0} 新建子会话", { 0: room.name })}
-            aria-haspopup="dialog"
-            onClick={(event) =>
-              setSessionPanel({ roomId: room.id, create: true, trigger: event.currentTarget })
-            }
+            className="room-item-more"
+            label={t("{0} 房间的更多操作", { 0: room.name })}
+            tooltip={false}
+            aria-haspopup="menu"
+            onClick={(event) => openRoomMenu(event, room, event.currentTarget)}
           >
-            <Icon name="plus" size={16} />
+            <Icon name="more" size={16} />
           </IconButton>
-        )}
-        {/* 触屏没有右键：给一个看得见的入口打开同一份房间菜单（里面有「管理房间…」，所以触屏上不再单放齿轮） */}
-        <IconButton
-          className="room-item-more"
-          label={t("{0} 房间的更多操作", { 0: room.name })}
-          tooltip={false}
-          aria-haspopup="menu"
-          onClick={(event) => openRoomMenu(event, room, event.currentTarget)}
-        >
-          <Icon name="more" size={16} />
-        </IconButton>
-        {isOwner && (
-          <Pressable
-            className="room-item-manage"
-            aria-label={t("管理房间 {0}", { 0: room.name })}
-            aria-haspopup="dialog"
-            onClick={(event) => openRoomDialog({ mode: "manage", room }, event.currentTarget)}
-          >
-            <Icon name="settings" size={14} />
-          </Pressable>
-        )}
+        </div>
         {expanded && (
           <SessionBranch
             directory={directoryOf(room)}
@@ -2915,6 +2931,21 @@ export function App({
           disabled: room.id === currentRoomId,
           onSelect: () => switchRoom(room.id),
         },
+        ...(!room.archivedAt
+          ? [
+              {
+                label: t("新建子会话"),
+                onSelect: () => {
+                  const trigger = row.querySelector<HTMLElement>(".room-item-main") ?? undefined;
+                  setSessionPanel({
+                    roomId: room.id,
+                    create: true,
+                    ...(trigger ? { trigger } : {}),
+                  });
+                },
+              },
+            ]
+          : []),
         {
           label: t("标为已读"),
           disabled:
