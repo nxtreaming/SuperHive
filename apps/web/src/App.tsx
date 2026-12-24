@@ -1422,13 +1422,15 @@ export function App({
           <Button
             size="sm"
             aria-label={t("启动 {0}", { 0: participant.username })}
-            onClick={() =>
+            onClick={(event) => {
+              event.stopPropagation();
               void local
                 .act(agent.id, "start")
                 .catch((reason: unknown) =>
                   setError(reason instanceof Error ? reason.message : String(reason)),
-                )
-            }
+                );
+            }}
+            onKeyDown={stopActivationKeys}
           >
             {t("启动")}
           </Button>
@@ -1442,7 +1444,11 @@ export function App({
         <Button
           size="sm"
           aria-label={t("重新接入 {0}", { 0: participant.username })}
-          onClick={(event) => openRejoinAgent(participant, event.currentTarget)}
+          onClick={(event) => {
+            event.stopPropagation();
+            openRejoinAgent(participant, event.currentTarget);
+          }}
+          onKeyDown={stopActivationKeys}
         >
           {t("重新接入")}
         </Button>
@@ -1450,7 +1456,11 @@ export function App({
           size="sm"
           label={t("从列表隐藏 {0}", { 0: participant.username })}
           tooltip={t("从列表隐藏")}
-          onClick={() => void hideRemovedMember(participant)}
+          onClick={(event) => {
+            event.stopPropagation();
+            void hideRemovedMember(participant);
+          }}
+          onKeyDown={stopActivationKeys}
         >
           <Icon name="close" size={14} />
         </IconButton>

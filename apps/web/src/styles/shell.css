@@ -1979,12 +1979,12 @@ div.member[role="button"] {
     display: none;
   }
 
-  .member[role="button"] .member-copy small {
+  .member[role="button"]:not(.muted) .member-copy small {
     line-height: 16px;
   }
 
   /* 名称和异常标记最多 25px，详情 16px。悬停时也放在原来 42px 的行里。 */
-  .member-list:not([data-details]) .member[role="button"] {
+  .member-list:not([data-details]) .member[role="button"]:not(.muted) {
     padding-block: 0;
   }
 
@@ -2074,6 +2074,14 @@ div.member[role="button"] {
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   line-height: 1;
+}
+
+/* 触屏每行已有「⋯」菜单可 @，不在每行常显 @ 按钮以免挤占名字空间。 */
+@media (hover: none) {
+  .member-shortcuts .member-mention-action,
+  .member-shortcuts:not(:has(.agent-settings-trigger)) {
+    display: none;
+  }
 }
 
 .member.muted {

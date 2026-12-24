@@ -16,6 +16,7 @@ import {
   type MetaResponse,
 } from "@superhive/protocol";
 import { attentionKind, attentionTarget, unloadedQuestion } from "./attention";
+import { fetchLatestAgentMessage, findLatestAgentMessage } from "./agent-latest-message";
 import { localizeServerPayload } from "./server-text";
 import type { ProgressTarget } from "./progress";
 import { t } from "./i18n";
@@ -194,10 +195,19 @@ export function useMessageJump({
   }>();
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const currentTopicRef = useRef(currentTopic);
+  currentTopicRef.current = currentTopic;
+  const visibleLimitRef = useRef(visibleLimit);
+  visibleLimitRef.current = visibleLimit;
+  const searchAbortRef = useRef<AbortController | undefined>(undefined);
 
   // 手动切换或发起另一次定位时，旧请求和已排队的跳转一起失效。即使切回原会话也不能恢复旧请求。
   const navigationRef = useRef<Navigation>({ roomId: currentRoomId });
   const beginNavigation = useCallback((roomId: string) => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = undefined;
     const navigation = { roomId };
     navigationRef.current = navigation;
     setPendingJump(undefined);
@@ -206,6 +216,7 @@ export function useMessageJump({
     setCrossRoomTarget(undefined);
     return navigation;
   }, []);
+  useEffect(() => () => searchAbortRef.current?.abort(), []);
   // 从提醒或搜索结果跨房间跳转时，目标会先于新房间快照登记，保留这一次定位。
   const enteringRoom = useCallback(
     (roomId: string) => {
@@ -492,27 +503,31 @@ export function useMessageJump({
   });
 
   function jumpToMessage(messageId: string, options?: JumpOptions) {
-    const message = messages.find((item) => item.id === messageId);
+    const currentMessages = messagesRef.current;
+    const message = currentMessages.find((item) => item.id === messageId);
     if (!message) {
       if (switchSession) void locateMessage({ messageId }, options);
       return;
     }
-    const navigation = beginNavigation(currentRoomId);
-    if (switchSession && message.sessionId !== sessionId) {
+    const navigation = beginNavigation(currentRoomIdRef.current);
+    const activeSessionId = sessionIdRef.current;
+    if (switchSession && message.sessionId !== activeSessionId) {
       switchSession(message.sessionId);
       setPendingLocate({ id: messageId, options, navigation });
       return;
     }
-    const visible = messages.filter((item) => item.sessionId === sessionId);
+    const visible = currentMessages.filter((item) => item.sessionId === activeSessionId);
     const index = visible.indexOf(message);
     if (index < 0) return;
     setOpenMachineIds((current) => new Set(current).add(messageId));
     // 跳到折起来的群闲聊：先把那一段展开（搜索结果、引用、#message 链接都走这里）
     if (isGroupChatter(message))
       setExpandedChatterIds((current) => new Set(current).add(messageId));
-    if (currentTopic && index < currentTopic.index) setExpandedTopicId(currentTopic.id);
+    const topic = currentTopicRef.current;
+    if (topic && index < topic.index) setExpandedTopicId(topic.id);
     const needed = visible.length - index;
-    if (needed > visibleLimit) setVisibleLimit(needed + 10);
+    if (needed > visibleLimitRef.current)
+      setVisibleLimit((current) => Math.max(current, needed + 10));
     setPendingJump({ id: messageId, options });
   }
 
@@ -568,20 +583,21 @@ export function useMessageJump({
     options?: JumpOptions,
   ) {
     if (window.matchMedia?.("(max-width: 1100px)").matches) closeMobilePanel(false);
+    const currentMessages = messagesRef.current;
     const matches = (message: ChatMessage) =>
       target.messageId ? message.id === target.messageId : message.seq === target.messageSeq;
-    const present = messages.find(matches);
+    const present = currentMessages.find(matches);
     if (present) {
       jumpToMessage(present.id, options);
       return;
     }
     if (!meta || !authToken) return;
-    const roomId = currentRoomId;
+    const roomId = currentRoomIdRef.current;
     const navigation = beginNavigation(roomId);
     const valid = () => navigationRef.current === navigation && roomId === currentRoomIdRef.current;
-    let earliest = messages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
+    let earliest = currentMessages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
     let scope: string | undefined;
-    const latest = messages.at(-1)?.seq;
+    const latest = currentMessages.at(-1)?.seq;
     // 比已载入的最新一条还新：切回有缓存的房间时，快照和断开期间的补拉还没回来，缓存里还没有它。
     // 从最新一条往后补到目标为止，和往前补一样不留空档
     const newer =
@@ -612,7 +628,8 @@ export function useMessageJump({
           if (!source) break;
           scope = source.sessionId ?? "main";
           earliest =
-            messages.find((m) => m.sessionId === source.sessionId)?.seq ?? Number.MAX_SAFE_INTEGER;
+            messagesRef.current.find((m) => m.sessionId === source.sessionId)?.seq ??
+            Number.MAX_SAFE_INTEGER;
         }
         const next = payload.messages.at(-1)?.seq;
         if (next === undefined || next <= afterSeq) break;
@@ -644,6 +661,118 @@ export function useMessageJump({
     setPendingLocate({ id: found.id, options, navigation });
   }
 
+  /**
+   * 跳到右侧成员栏指定 Agent 在本房间最近一条有效发言：
+   * 1. 先看当前会话已加载消息（命中即刻跳转、零请求）；
+   * 2. 若当前会话可能有未加载的更早历史或房间有其他子会话，向 /api/search 查最近一条（优先当前会话，其次整间房），
+   *    再经 locateMessage 无空档补齐并高亮定位；
+   * 3. 别人的只读房间（未放行 /api/search）仅在已加载消息内定位并如实提示。
+   */
+  async function locateLatestBySender(
+    senderName: string,
+    context: {
+      remote?: boolean;
+      hasSessions?: boolean;
+      sessionFirstSeq?: number | undefined;
+      roomFirstSeq?: number | undefined;
+      roomLatestSeq?: number | undefined;
+    } = {},
+  ) {
+    const roomId = currentRoomIdRef.current;
+    const startSessionId = sessionIdRef.current;
+    const currentMessages = messagesRef.current;
+    const inSession = findLatestAgentMessage(currentMessages, roomId, senderName, startSessionId);
+    if (inSession) {
+      jumpToMessage(inSession.id);
+      return;
+    }
+    const inOtherSession = context.hasSessions
+      ? findLatestAgentMessage(currentMessages, roomId, senderName, "any")
+      : undefined;
+    const sessionMessages = currentMessages.filter(
+      (message) => message.roomId === roomId && message.sessionId === startSessionId,
+    );
+    const earliestInSession = sessionMessages[0]?.seq;
+    const currentSessionComplete =
+      messagesLoaded &&
+      (context.sessionFirstSeq === 0 ||
+        (context.sessionFirstSeq !== undefined &&
+          earliestInSession !== undefined &&
+          earliestInSession <= context.sessionFirstSeq) ||
+        (!context.hasSessions &&
+          ((context.roomFirstSeq !== undefined &&
+            earliestInSession !== undefined &&
+            earliestInSession <= context.roomFirstSeq) ||
+            (currentMessages.length === 0 && context.roomLatestSeq === 0))));
+    const roomEmpty = messagesLoaded && currentMessages.length === 0 && context.roomLatestSeq === 0;
+    const roomComplete =
+      roomEmpty ||
+      (messagesLoaded &&
+        !context.hasSessions &&
+        context.roomFirstSeq !== undefined &&
+        currentMessages[0]?.seq !== undefined &&
+        currentMessages[0]!.seq <= context.roomFirstSeq);
+
+    const needServer =
+      !context.remote &&
+      Boolean(meta && authToken) &&
+      !roomComplete &&
+      (!currentSessionComplete || Boolean(context.hasSessions));
+
+    if (!needServer) {
+      if (inOtherSession) {
+        jumpToMessage(inOtherSession.id);
+        return;
+      }
+      setGotoNotice(
+        context.remote && !roomComplete
+          ? t("@{0} 在已加载的消息里还没有发过消息。", { 0: senderName })
+          : t("@{0} 在这个房间还没有发过消息。", { 0: senderName }),
+      );
+      return;
+    }
+
+    const navigation = beginNavigation(roomId);
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const valid = () =>
+      navigationRef.current === navigation &&
+      currentRoomIdRef.current === roomId &&
+      sessionIdRef.current === startSessionId;
+    try {
+      const found = await fetchLatestAgentMessage({
+        base,
+        authToken: authToken!,
+        roomId,
+        senderName,
+        ...(context.hasSessions && !currentSessionComplete
+          ? { sessionScope: startSessionId ?? "main", fallbackRoom: true }
+          : {}),
+        signal: controller.signal,
+      });
+      if (!valid()) return;
+      if (searchAbortRef.current === controller) searchAbortRef.current = undefined;
+      if (!found) {
+        if (inOtherSession) {
+          jumpToMessage(inOtherSession.id);
+          return;
+        }
+        setGotoNotice(t("@{0} 在这个房间还没有发过消息。", { 0: senderName }));
+        return;
+      }
+      if (messagesRef.current.some((message) => message.id === found.id)) {
+        jumpToMessage(found.id);
+        return;
+      }
+      await locateMessage({ messageId: found.id, messageSeq: found.seq });
+    } catch (reason) {
+      if (!valid() || (reason instanceof Error && reason.name === "AbortError")) return;
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (searchAbortRef.current === controller) searchAbortRef.current = undefined;
+    }
+  }
+
   return {
     highlightedMessageId,
     setHighlightedMessageId,
@@ -659,5 +788,6 @@ export function useMessageJump({
     locateProgress,
     locateAttention,
     locateMessage,
+    locateLatestBySender,
   };
 }

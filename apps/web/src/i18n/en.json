@@ -4431,5 +4431,9 @@
   "再次连接需要重新扫码。": "Scan again to reconnect.",
   "手机配对操作失败。": "Phone pairing failed.",
   "配对码可能已过期，暂时无法确认设备状态。": "The code may have expired. Device status is unavailable.",
-  "有效期至 {0}": "Expires {0}"
+  "有效期至 {0}": "Expires {0}",
+  "最近消息 #{0} · 点击跳过去": "Latest message #{0} · click to jump",
+  "点击跳到最近一条消息": "Click to jump to latest message",
+  "@{0} 在这个房间还没有发过消息。": "@{0} hasn't sent a message in this room yet.",
+  "@{0} 在已加载的消息里还没有发过消息。": "@{0} has no messages in the loaded history yet."
 }

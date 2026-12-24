@@ -62,6 +62,7 @@ import { useMessageActions } from "./use-message-actions";
 import { splitMentions } from "./machine-message";
 import { plainPreview } from "./activity";
 import { agentTaskAttention, agentTasks, isRunningTask, nextAgentTaskIndex } from "./agent-tasks";
+import { indexLatestAgentMessages } from "./agent-latest-message";
 import { answerAwaits, attentionLabels, awaitingAnswerLabel } from "./attention";
 import { ArtifactsPanel, useArtifactCount } from "./artifacts";
 import type { RoomData } from "./use-room-data";
@@ -568,6 +569,7 @@ export function useRoomWorkspace({
     jumpToMessage,
     locateAttention,
     locateMessage,
+    locateLatestBySender,
   } = jump;
   const locateMessageRef = useRef(locateMessage);
   locateMessageRef.current = locateMessage;
@@ -779,6 +781,25 @@ export function useRoomWorkspace({
       jumpToMessage(task.messageId);
     }
   }
+  const hasSessions = Boolean(
+    currentRoom?.sessions?.length || sessionId || room.messages.some((item) => !!item.sessionId),
+  );
+  const latestAgentMessages = useMemo(
+    () => indexLatestAgentMessages(room.messages, currentRoomId, sessionId),
+    [room.messages, currentRoomId, sessionId],
+  );
+  function latestAgentMessageSeq(name: string): number | undefined {
+    return latestAgentMessages.inSession.get(name.toLocaleLowerCase())?.seq;
+  }
+  function openAgentLatestMessage(name: string) {
+    void locateLatestBySender(name, {
+      remote: Boolean(remote),
+      hasSessions,
+      sessionFirstSeq: session?.firstSeq,
+      roomFirstSeq: room.firstSeq,
+      roomLatestSeq: room.latestSeqRef.current,
+    });
+  }
   const { count: artifactCount, setCounts: setArtifactCounts } = useArtifactCount({
     base,
     token: authToken,
@@ -925,6 +946,8 @@ export function useRoomWorkspace({
     actions,
     agentTaskSummary,
     openAgentTask,
+    latestAgentMessageSeq,
+    openAgentLatestMessage,
     taskMessageSeq,
     enterRoom,
   };
@@ -1165,6 +1188,8 @@ export function RoomWorkspace({
     actions,
     agentTaskSummary,
     openAgentTask,
+    latestAgentMessageSeq,
+    openAgentLatestMessage,
     remote,
     readOnly,
   } = workspace;
@@ -1562,6 +1587,8 @@ export function RoomWorkspace({
         online={online}
         openAgentDialog={openAgentDialog}
         openAgentTask={openAgentTask}
+        latestAgentMessageSeq={latestAgentMessageSeq}
+        openAgentLatestMessage={openAgentLatestMessage}
         openMemberMenu={openMemberMenu}
         panelWidths={panelWidths}
         previewDocked={previewDocked}

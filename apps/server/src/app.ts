@@ -788,16 +788,18 @@ const messagesQuerySchema = z
 /** 空串当作没给：网页清掉筛选时可能带着空参数 */
 const optionalParam = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((value) => (typeof value === "string" && !value.trim() ? undefined : value), schema);
-/** 关键词、房间、发送人至少给一样；只给房间或发送人时按时间倒序列出 */
+/** 关键词、房间、发送人至少给一样；只给房间或发送人时按时间倒序列出；sessionId 只能配 roomId 用 */
 const searchQuerySchema = z
   .object({
     q: optionalParam(z.string().trim().max(200).optional()),
     roomId: optionalParam(roomParamsSchema.shape.roomId.optional()),
+    sessionId: optionalParam(z.union([z.string().uuid(), z.literal("main")]).optional()),
     sender: optionalParam(z.string().trim().max(64).optional()),
     beforeSeq: optionalParam(z.coerce.number().int().min(1).optional()),
     limit: z.coerce.number().int().min(1).max(100).default(50),
   })
-  .refine((query) => Boolean(query.q || query.roomId || query.sender));
+  .refine((query) => Boolean(query.q || query.roomId || query.sender))
+  .refine((query) => !query.sessionId || Boolean(query.roomId));
 /** 给了房间只列这个房间里发过言的 */
 const searchMembersQuerySchema = z.object({
   roomId: optionalParam(roomParamsSchema.shape.roomId.optional()),
@@ -11353,6 +11355,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         database.searchMessages({
           ...(query.data.q ? { query: query.data.q } : {}),
           ...(roomId ? { roomId } : {}),
+          ...(query.data.sessionId ? { sessionId: query.data.sessionId } : {}),
           ...(roomIds ? { roomIds } : {}),
           ...(query.data.sender ? { sender: query.data.sender } : {}),
           ...(query.data.beforeSeq ? { beforeSeq: query.data.beforeSeq } : {}),

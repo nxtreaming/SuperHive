@@ -450,6 +450,8 @@ function parseText(raw: string | null | undefined): WireServerText | undefined {
 export type MessageSearch = {
   query?: string;
   roomId?: string;
+  /** 限定在单个房间的某个会话里查（"main" 为主对话，其余为子会话 ID）；仅与 roomId 同用 */
+  sessionId?: string;
   /** 只在这几个房间里查（访客能进的房间） */
   roomIds?: string[];
   /** 发送人名字，不分大小写 */
@@ -5001,7 +5003,11 @@ export class HiveDatabase {
     // 全文索引那条路径上游标要落在 f.rowid 上，全文索引才能自己按 rowid 倒序边取边停
     if (search.beforeSeq !== undefined) add(fts ? "f.rowid < ?" : "m.seq < ?", search.beforeSeq);
     add("m.deleted_at IS NULL");
-    if (roomId) add("m.room_id = ?", roomId);
+    if (roomId) {
+      add("m.room_id = ?", roomId);
+      if (search.sessionId === "main") add("m.session_id IS NULL");
+      else if (search.sessionId) add("m.session_id = ?", search.sessionId);
+    }
     if (roomIds) {
       add(`m.room_id IN (${roomIds.map(() => "?").join(", ")})`);
       params.push(...roomIds);

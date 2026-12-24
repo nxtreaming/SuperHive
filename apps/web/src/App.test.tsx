@@ -610,10 +610,30 @@ describe("App mention autocomplete", () => {
           return jsonResponse({ members: [{ username: "Bob", type: "human" }] });
         }
         if (url.includes("/api/search")) {
-          const query = new URL(url).searchParams.get("q") ?? "";
+          const params = new URL(url).searchParams;
+          const query = params.get("q") ?? "";
+          const roomId = params.get("roomId");
+          const sender = params.get("sender")?.toLocaleLowerCase();
+          const sessionId = params.get("sessionId");
+          const beforeSeq = params.get("beforeSeq");
+          const limit = Number(params.get("limit") ?? 50);
+          const matched = crossRoom.searchable
+            .filter((message) => !message.deletedAt)
+            .filter((message) => !query || message.content.includes(query))
+            .filter((message) => !roomId || message.roomId === roomId)
+            .filter((message) => !sender || message.senderName.toLocaleLowerCase() === sender)
+            .filter((message) =>
+              !sessionId
+                ? true
+                : sessionId === "main"
+                  ? !message.sessionId
+                  : message.sessionId === sessionId,
+            )
+            .filter((message) => beforeSeq === null || message.seq < Number(beforeSeq))
+            .sort((a, b) => b.seq - a.seq);
           return jsonResponse({
-            messages: crossRoom.searchable.filter((message) => message.content.includes(query)),
-            hasMore: false,
+            messages: matched.slice(0, limit),
+            hasMore: matched.length > limit,
           });
         }
         if (/\/api\/rooms\/[^/]+\/messages/.test(url)) {
@@ -1529,7 +1549,7 @@ describe("App mention autocomplete", () => {
       expect(await panel.findByRole("button", { name: "remote 的设置" })).toBeTruthy();
       expect(panel.queryByRole("button", { name: /^(Twin|twin|VisitorBot) 的设置$/ })).toBeNull();
       const row = panel.getByText(name).closest<HTMLElement>(".member")!;
-      if (status === "offline") expect(row.tabIndex).toBe(-1);
+      if (status === "offline") expect(row.tabIndex).toBe(0);
       row.focus();
       fireEvent.contextMenu(row);
       const menu = within(screen.getByRole("menu"));
@@ -8061,9 +8081,151 @@ describe("App mention autocomplete", () => {
     // 忙碌时 @ 它走名字旁的按钮
     await user.click(within(row).getByRole("button", { name: "在输入框里 @helper" }));
     expect(composer.value).toBe("@helper ");
-    // 空闲的 Agent 照旧点一下 @ 它
-    await user.click(memberRow("idle-bot"));
+    // 空闲的 Agent 点击跳最近消息（未发过消息时提示），@ 它同样走名字旁的快捷按钮
+    const idleRow = memberRow("idle-bot");
+    await user.click(idleRow);
+    expect(composer.value).toBe("@helper ");
+    expect(await screen.findByText("@idle-bot 在这个房间还没有发过消息。")).toBeTruthy();
+    await user.click(within(idleRow).getByRole("button", { name: "在输入框里 @idle-bot" }));
     expect(composer.value).toContain("@idle-bot");
+  });
+
+  it("clicking an idle or offline agent jumps to its latest message (including unloaded history) while keeping @ shortcut and human click", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+    const now = new Date().toISOString();
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const bob = participant("00000000-0000-4000-8000-000000000002", "Bob", "human");
+    const idle = participant("00000000-0000-4000-8000-000000000003", "idle-bot", "agent");
+    const offline = {
+      ...participant("00000000-0000-4000-8000-000000000004", "past-bot", "agent"),
+      status: "offline" as const,
+      provider: "codex",
+    };
+    const quiet = participant("00000000-0000-4000-8000-000000000005", "quiet-bot", "agent");
+    const makeMsg = (
+      seq: number,
+      sender: Participant,
+      content: string,
+      extra: Partial<ChatMessage> = {},
+    ): ChatMessage => ({
+      id: `00000000-0000-4000-8000-0000000009${String(seq).padStart(2, "0")}`,
+      roomId: "general",
+      seq,
+      senderId: sender.id,
+      senderName: sender.username,
+      senderType: sender.type,
+      content,
+      mentions: [],
+      traceId: "00000000-0000-4000-8000-0000000000f9",
+      hopCount: 0,
+      createdAt: now,
+      ...extra,
+    });
+    const oldOfflineReply = makeMsg(1, offline, "早前的离线 Agent 报告");
+    const idleFirst = makeMsg(4, idle, "第一版结果");
+    const idleLatest = makeMsg(5, idle, "最新一条结果");
+    const idleReceipt = makeMsg(6, idle, "📬 子任务回执", { kind: "receipt" });
+    crossRoom.searchable = [oldOfflineReply, idleFirst, idleLatest, idleReceipt];
+    artifactsApi.history = [
+      oldOfflineReply,
+      makeMsg(2, self, "中间消息"),
+      makeMsg(3, self, "继续"),
+      idleFirst,
+      idleLatest,
+      idleReceipt,
+    ];
+    localApi.enabled = true;
+    localApi.agents = [
+      localAgent({
+        id: "00000000-0000-4000-8000-0000000000d1",
+        name: "past-bot",
+        provider: "codex",
+        status: "stopped",
+        cwd: "/tmp/demo",
+      }),
+    ];
+
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, bob, idle, quiet, offline],
+        messages: [idleFirst, idleLatest, idleReceipt],
+        firstSeq: 1,
+        latestSeq: 6,
+      }),
+    );
+
+    const memberRow = (name: string) =>
+      [...document.querySelectorAll<HTMLElement>(".member-list .member")].find(
+        (row) => row.querySelector("strong")?.firstChild?.textContent === name,
+      )!;
+    const shadow = () => document.querySelector(".message-list")!.shadowRoot!;
+    const highlighted = (message: ChatMessage) =>
+      shadow()
+        .querySelector(`[data-message-id="${message.id}"]`)
+        ?.classList.contains("highlighted");
+    const composer = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
+
+    const idleRow = await waitFor(() => {
+      const el = memberRow("idle-bot");
+      expect(el).toBeTruthy();
+      return el;
+    });
+    expect(document.getElementById(idleRow.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "最近消息 #5 · 点击跳过去",
+    );
+    await user.click(idleRow);
+    await waitFor(() => expect(highlighted(idleLatest)).toBe(true));
+    expect(highlighted(idleReceipt)).toBe(false);
+    expect(composer.value).toBe("");
+
+    // 离线 Agent 最近消息在更早历史里：经 /api/search 找到并补拉后高亮跳转
+    const offlineRow = memberRow("past-bot");
+    expect(offlineRow.getAttribute("role")).toBe("button");
+    expect(offlineRow.tabIndex).toBe(0);
+    // 点离线行里的「启动」按钮不能冒泡触发跳转（先等本机列表载入完成）
+    const startBtn = await within(offlineRow).findByRole("button", { name: "启动 past-bot" });
+    expect(document.getElementById(offlineRow.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "点击跳到最近一条消息",
+    );
+    await user.click(startBtn);
+    expect(
+      localApi.requests.some((request) =>
+        request.url.endsWith("/api/local/agents/00000000-0000-4000-8000-0000000000d1/start"),
+      ),
+    ).toBe(true);
+    expect(highlighted(oldOfflineReply)).toBeFalsy();
+
+    await user.click(offlineRow);
+    await waitFor(() => expect(highlighted(oldOfflineReply)).toBe(true));
+    expect(composer.value).toBe("");
+
+    // 没发过消息的 Agent 给出明确提示
+    await user.click(memberRow("quiet-bot"));
+    expect(await screen.findByText("@quiet-bot 在这个房间还没有发过消息。")).toBeTruthy();
+    expect(composer.value).toBe("");
+
+    // 移动端成员抽屉里用键盘跳到空闲 Agent 的最近消息，抽屉关闭后焦点还给触发按钮
+    const trigger = screen.getByRole("button", { name: "打开成员列表" });
+    await user.click(trigger);
+    expect(document.querySelector(".members-panel.mobile-open")).toBeTruthy();
+    idleRow.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(document.querySelector(".members-panel.mobile-open")).toBeNull();
+
+    // 人类成员点击仍保留 @，空闲 Agent 也可通过悬停的 @ 快捷按钮 @
+    await user.click(memberRow("Bob"));
+    expect(composer.value).toBe("@Bob ");
+    await user.click(within(idleRow).getByRole("button", { name: "在输入框里 @idle-bot" }));
+    expect(composer.value).toBe("@Bob @idle-bot ");
   });
 
   it("clicking an agent that is waiting on you jumps to its question before what it is running", async () => {
@@ -8274,11 +8436,14 @@ describe("App mention autocomplete", () => {
     expect(row.classList.contains("has-task")).toBe(false);
     expect(row.querySelector(".member-elapsed")).toBeNull();
     expect(row.querySelector(".status-dot.busy")).toBeNull();
-    expect(row.getAttribute("aria-describedby")).toBeNull();
-    // 点它照空闲的样子 @ 它，不切到别的房间
+    expect(document.getElementById(row.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "点击跳到最近一条消息",
+    );
+    // 点它按当前房间空闲 Agent 找最近消息（不切到别的房间，也不塞进 @）
     const composer = screen.getByRole("textbox", { name: "消息" }) as HTMLTextAreaElement;
     await user.click(row);
-    expect(composer.value).toContain("@helper");
+    expect(await screen.findByText("@helper 在这个房间还没有发过消息。")).toBeTruthy();
+    expect(composer.value).toBe("");
     expect(FakeWebSocket.instances).toHaveLength(1);
 
     // 当前房间的 helper 也接了一件：只算这一件，别的房间那两条不算进条数、也不往前排

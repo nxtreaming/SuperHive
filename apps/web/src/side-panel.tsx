@@ -80,6 +80,8 @@ export function SidePanel({
   online,
   openAgentDialog,
   openAgentTask,
+  latestAgentMessageSeq,
+  openAgentLatestMessage,
   openMemberMenu,
   panelWidths,
   previewDocked,
@@ -152,6 +154,10 @@ export function SidePanel({
   online: Participant[];
   openAgentDialog: (trigger: HTMLButtonElement) => void;
   openAgentTask: (name: string) => void;
+  /** 当前会话里已加载的该 Agent 最近一条消息序号（用于悬停提示） */
+  latestAgentMessageSeq: (name: string) => number | undefined;
+  /** 点击空闲或离线 Agent 时跳到它在本房间最近一条消息 */
+  openAgentLatestMessage: (name: string) => void;
   openMemberMenu: (
     event: ReactMouseEvent<HTMLElement>,
     participant: Participant,
@@ -452,10 +458,14 @@ export function SidePanel({
                     context && limit && context.contextTokens >= limit * 0.8
                       ? Math.round((100 * context.contextTokens) / limit)
                       : undefined;
+                  const isAgent = participant.type === "agent";
+                  const latestSeq =
+                    isAgent && !task ? latestAgentMessageSeq(participant.username) : undefined;
                   const activate = () => {
-                    // 提及会聚焦输入框。跳到任务时则把键盘焦点还给打开抽屉的按钮。
-                    closeMobilePanel(Boolean(task) && mobilePanel === "members");
+                    // 人类成员点按仍会 @ 并聚焦输入框；Agent 点按跳到在办任务或最近一条消息，抽屉关闭后焦点还给触发按钮。
+                    closeMobilePanel(isAgent && mobilePanel === "members");
                     if (task) openAgentTask(participant.username);
+                    else if (isAgent) openAgentLatestMessage(participant.username);
                     else appendMention(participant.username);
                   };
                   return (
@@ -471,9 +481,17 @@ export function SidePanel({
                         {...longPress}
                         onContextMenu={(event) => openMemberMenu(event, participant)}
                       >
-                        {/* 用 div 承载点击：访客行里还要嵌入「⋯」按钮，button 不能嵌套 button。
-                          忙碌时悬停提示它在做哪条、点击会跳过去，读屏聚焦时作为描述念出 */}
-                        <Tooltip content={task ? memberTaskHint(task) : undefined}>
+                        {/* 用 div 承载点击：行里还要嵌入设置和 @ 快捷按钮，button 不能嵌套 button。
+                          Agent 悬停提示点击会跳到当前任务或最近一条消息，读屏聚焦时作为描述念出 */}
+                        <Tooltip
+                          content={
+                            task
+                              ? memberTaskHint(task)
+                              : isAgent
+                                ? memberLatestMessageHint(latestSeq)
+                                : undefined
+                          }
+                        >
                           <div
                             role="button"
                             tabIndex={0}
@@ -536,21 +554,27 @@ export function SidePanel({
                                 )}
                               </MemberNameRow>
                               <span className="member-shortcuts">
-                                {participant.type === "agent" && agentSettingsButton(participant)}
-                                {task && (
-                                  <span className="guest-actions">
-                                    <Pressable
-                                      className="guest-actions-trigger member-mention-trigger"
-                                      aria-label={t("在输入框里 @{0}", { 0: participant.username })}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        closeMobilePanel(false);
-                                        appendMention(participant.username);
-                                      }}
-                                      onKeyDown={stopActivationKeys}
+                                {isAgent && agentSettingsButton(participant)}
+                                {isAgent && !readOnly && (
+                                  <span className="guest-actions member-mention-action">
+                                    <Tooltip
+                                      content={t("在输入框里 @{0}", { 0: participant.username })}
                                     >
-                                      @
-                                    </Pressable>
+                                      <Pressable
+                                        className="guest-actions-trigger member-mention-trigger"
+                                        aria-label={t("在输入框里 @{0}", {
+                                          0: participant.username,
+                                        })}
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          closeMobilePanel(false);
+                                          appendMention(participant.username);
+                                        }}
+                                        onKeyDown={stopActivationKeys}
+                                      >
+                                        @
+                                      </Pressable>
+                                    </Tooltip>
                                   </span>
                                 )}
                               </span>
@@ -625,90 +649,117 @@ export function SidePanel({
                         <p className="offline-label">
                           {t(group.label, { 0: group.members.length })}
                         </p>
-                        {group.members.map((participant) => (
-                          <div
-                            key={participant.id}
-                            className="member-row"
-                            id={`side-member-${participant.id}`}
-                            {...longPress}
-                            onContextMenu={(event) => openMemberMenu(event, participant)}
-                          >
-                            {/* 房主自己用 hive join 接进来的 Agent 离线了：悬停说清怎么连回来（Server 替不了它在那台电脑上起进程） */}
-                            <Tooltip content={reconnectHint(participant)}>
-                              <div
-                                className="member muted"
-                                // 离线的访客 Agent 没有齿轮。设置关闭后让右键菜单能回到这一行，不增加 Tab 停靠点。
-                                tabIndex={isOwner && participant.type === "agent" ? -1 : undefined}
+                        {group.members.map((participant) => {
+                          const isAgent = participant.type === "agent";
+                          const latestSeq = isAgent
+                            ? latestAgentMessageSeq(participant.username)
+                            : undefined;
+                          const activateOffline = () => {
+                            closeMobilePanel(mobilePanel === "members");
+                            openAgentLatestMessage(participant.username);
+                          };
+                          return (
+                            <div
+                              key={participant.id}
+                              className="member-row"
+                              id={`side-member-${participant.id}`}
+                              {...longPress}
+                              onContextMenu={(event) => openMemberMenu(event, participant)}
+                            >
+                              {/* 房主自己用 hive join 接进来的 Agent 离线了：悬停说清怎么连回来（Server 替不了它在那台电脑上起进程）；
+                                其余离线 Agent 悬停提示点击可跳到最近一条消息 */}
+                              <Tooltip
+                                content={
+                                  reconnectHint(participant) ??
+                                  (isAgent ? memberLatestMessageHint(latestSeq) : undefined)
+                                }
                               >
-                                <span
-                                  className={`avatar ${participant.type}`}
-                                  style={
-                                    participant.type === "human"
-                                      ? avatarHueStyle(participant.username)
+                                <div
+                                  className="member muted"
+                                  role={isAgent ? "button" : undefined}
+                                  tabIndex={isAgent ? 0 : undefined}
+                                  onClick={isAgent ? activateOffline : undefined}
+                                  onKeyDown={
+                                    isAgent
+                                      ? (event) => {
+                                          if (event.target !== event.currentTarget) return;
+                                          if (event.key !== "Enter" && event.key !== " ") return;
+                                          event.preventDefault();
+                                          activateOffline();
+                                        }
                                       : undefined
                                   }
-                                  aria-hidden="true"
                                 >
-                                  <AvatarGlyph
-                                    type={participant.type}
-                                    name={participant.username}
-                                    provider={participant.provider}
-                                    avatar={participant.avatar}
-                                  />
-                                </span>
-                                <span className="member-copy">
-                                  <strong className="member-name-row">
-                                    <MemberName name={participant.username} />
-                                    {isLeadAgent(participant) && <LeadMark />}
-                                  </strong>
-                                  {participant.type === "agent" && (
-                                    <span className="member-shortcuts">
-                                      {agentSettingsButton(participant)}
-                                    </span>
-                                  )}
-                                  <small>
-                                    {participant.access ? (
-                                      <>
-                                        {participant.type === "agent"
-                                          ? `${agentProviderLabel(participant.provider)} · `
-                                          : ""}
-                                        <GuestAccessBadge
-                                          participant={participant}
-                                          now={accessNow}
-                                        />
-                                      </>
-                                    ) : participant.type === "agent" ? (
-                                      isRemovedMember(participant) ? (
-                                        t("{0} · 已移除", {
-                                          0: agentProviderLabel(participant.provider),
-                                        })
-                                      ) : (
-                                        // 离线了也照样写身份：@ 它会排队，等它回来接着做
-                                        joinDots([
-                                          t("{0} · 离线", {
-                                            0: agentProviderLabel(participant.provider),
-                                          }),
-                                          memberPersonaLabel(participant),
-                                        ])
-                                      )
-                                    ) : (
-                                      t("Human · 离线")
+                                  <span
+                                    className={`avatar ${participant.type}`}
+                                    style={
+                                      participant.type === "human"
+                                        ? avatarHueStyle(participant.username)
+                                        : undefined
+                                    }
+                                    aria-hidden="true"
+                                  >
+                                    <AvatarGlyph
+                                      type={participant.type}
+                                      name={participant.username}
+                                      provider={participant.provider}
+                                      avatar={participant.avatar}
+                                    />
+                                  </span>
+                                  <span className="member-copy">
+                                    <strong className="member-name-row">
+                                      <MemberName name={participant.username} />
+                                      {isLeadAgent(participant) && <LeadMark />}
+                                    </strong>
+                                    {isAgent && (
+                                      <span className="member-shortcuts">
+                                        {agentSettingsButton(participant)}
+                                      </span>
                                     )}
-                                  </small>
-                                </span>
-                                {/* 能启动 / 重新接入的平时只显示离线的圈，悬停或键盘移到这一行时换成按钮 */}
-                                {memberRecoveryActions(participant)}
-                                <span
-                                  className="status-dot offline"
-                                  aria-label={
-                                    isRemovedMember(participant) ? t("已移除") : t("离线")
-                                  }
-                                />
-                              </div>
-                            </Tooltip>
-                            {memberMoreButton(participant)}
-                          </div>
-                        ))}
+                                    <small>
+                                      {participant.access ? (
+                                        <>
+                                          {isAgent
+                                            ? `${agentProviderLabel(participant.provider)} · `
+                                            : ""}
+                                          <GuestAccessBadge
+                                            participant={participant}
+                                            now={accessNow}
+                                          />
+                                        </>
+                                      ) : isAgent ? (
+                                        isRemovedMember(participant) ? (
+                                          t("{0} · 已移除", {
+                                            0: agentProviderLabel(participant.provider),
+                                          })
+                                        ) : (
+                                          // 离线了也照样写身份：@ 它会排队，等它回来接着做
+                                          joinDots([
+                                            t("{0} · 离线", {
+                                              0: agentProviderLabel(participant.provider),
+                                            }),
+                                            memberPersonaLabel(participant),
+                                          ])
+                                        )
+                                      ) : (
+                                        t("Human · 离线")
+                                      )}
+                                    </small>
+                                  </span>
+                                  {/* 能启动 / 重新接入的平时只显示离线的圈，悬停或键盘移到这一行时换成按钮 */}
+                                  {memberRecoveryActions(participant)}
+                                  <span
+                                    className="status-dot offline"
+                                    aria-label={
+                                      isRemovedMember(participant) ? t("已移除") : t("离线")
+                                    }
+                                  />
+                                </div>
+                              </Tooltip>
+                              {memberMoreButton(participant)}
+                            </div>
+                          );
+                        })}
                       </Fragment>
                     ),
                 )}
@@ -949,4 +1000,10 @@ function memberTaskHint({ count, seq, attention }: AgentTaskSummary) {
   return count > 1
     ? t("{0} 等 {1} 条 · 点击跳过去", { 0: doing, 1: count })
     : t("{0} · 点击跳过去", { 0: doing });
+}
+
+export function memberLatestMessageHint(seq: number | undefined) {
+  return seq !== undefined
+    ? t("最近消息 #{0} · 点击跳过去", { 0: seq })
+    : t("点击跳到最近一条消息");
 }
