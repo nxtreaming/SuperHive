@@ -201,9 +201,12 @@ class FakeConcurrentRoom {
   }
 }
 
-async function waitUntil(check: () => boolean, timeoutMs = 4_000): Promise<void> {
+async function waitUntil(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs = 4_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!check()) {
+  while (!(await check())) {
     if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -411,10 +414,9 @@ describe("AgentBridge 跨子会话并行执行", () => {
     );
   });
 
-  it("单会话取消、单会话换新会话与空闲槽位 Responder 自动回收互不干扰", async () => {
+  it("单会话取消与单会话换新会话互不干扰，换新后落盘清空对应槽位 threadId", async () => {
     const { room, mainResponder, responders, store } = await makeBridge({
       maxConcurrentSessions: 3,
-      idleSlotMs: 40,
     });
     await room.connect();
     const s1 = "44444444-4444-4444-8444-444444444444";
@@ -464,19 +466,55 @@ describe("AgentBridge 跨子会话并行执行", () => {
       sessionId: s1,
     });
     responders.get(s1)![0]!.finish(1, "sub-done", "th-sub-1");
-    await waitUntil(() => room.newSessionApplied.some((item) => item.sessionId === s1));
-    const saved = await store.load();
-    expect(saved?.threadId).toBeUndefined();
-    expect(saved?.sessions?.[s1]?.threadId).toBeUndefined();
+    await waitUntil(
+      () =>
+        room.newSessionApplied.some((item) => item.sessionId === s1) &&
+        room.statuses(mSub2.id).includes("completed"),
+    );
+    // runBatch finally 先触发 reportNewSessionApplied 再异步 store.save()，等落盘完成后核对磁盘状态
+    await waitUntil(async () => {
+      const saved = await store.load();
+      return (
+        saved?.threadId === undefined &&
+        saved?.sessions?.[s1]?.threadId === undefined &&
+        saved?.newSessionRequestedSessions?.[s1] === undefined
+      );
+    });
 
-    // 空闲超过 idleSlotMs 后，子会话的 Responder 自动关闭回收，再次唤醒时新建 Responder
-    await waitUntil(() => responders.get(s1)![0]!.closed === 1);
-    const mSub3 = chat({ sessionId: s1, content: "@agent-a 回收后重新唤醒" });
+    // 换新后下一轮不再续接旧的 th-sub-1
+    const mSub3 = chat({ sessionId: s1, content: "@agent-a 换新后重新开工" });
     room.mention(mSub3);
-    await waitUntil(() => (responders.get(s1)?.length ?? 0) === 2);
-    expect(responders.get(s1)![1]!.calls[0]!.input.threadId).toBeUndefined();
-    responders.get(s1)![1]!.finish(0, "sub-reborn", "th-sub-2");
+    await waitUntil(() => responders.get(s1)![0]!.calls.length === 3);
+    expect(responders.get(s1)![0]!.calls[2]!.input.threadId).toBeUndefined();
+    responders.get(s1)![0]!.finish(2, "sub-fresh", "th-sub-2");
     await waitUntil(() => room.statuses(mSub3.id).includes("completed"));
+  });
+
+  it("空闲非主槽位 Responder 超时自动关闭回收，再次唤醒时新建 Responder 且不影响主槽", async () => {
+    const { room, mainResponder, responders } = await makeBridge({
+      maxConcurrentSessions: 3,
+      idleSlotMs: 50,
+    });
+    await room.connect();
+    const s1 = "44444444-4444-4444-8444-444444444445";
+
+    const mSub1 = chat({ sessionId: s1, content: "@agent-a 子会话首次任务" });
+    room.mention(mSub1);
+    await waitUntil(() => (responders.get(s1)?.[0]?.calls.length ?? 0) === 1);
+    responders.get(s1)![0]!.finish(0, "sub-1-done", "th-sub-idle");
+    await waitUntil(() => room.statuses(mSub1.id).includes("completed"));
+
+    // 空闲超过 idleSlotMs 后，子会话的 Responder 自动关闭回收，主槽不关闭
+    await waitUntil(() => responders.get(s1)![0]!.closed === 1);
+    expect(mainResponder.closed).toBe(0);
+
+    // 再次唤醒时新建 Responder 并续接保存的 threadId
+    const mSub2 = chat({ sessionId: s1, content: "@agent-a 回收后重新唤醒" });
+    room.mention(mSub2);
+    await waitUntil(() => (responders.get(s1)?.length ?? 0) === 2);
+    expect(responders.get(s1)![1]!.calls[0]!.input.threadId).toBe("th-sub-idle");
+    responders.get(s1)![1]!.finish(0, "sub-reborn", "th-sub-idle-2");
+    await waitUntil(() => room.statuses(mSub2.id).includes("completed"));
   });
 
   it("双会话并行期间崩溃重启后，各自从 inflight 与 inflights[sessionId] 独立恢复", async () => {
@@ -535,10 +573,11 @@ describe("AgentBridge 跨子会话并行执行", () => {
         room.statuses(mMain.id).includes("completed") &&
         room.statuses(mSub.id).includes("completed"),
     );
-    // 磁盘 inflight 与 inflights 全部清空
-    const saved = await store.load();
-    expect(saved?.inflight).toBeUndefined();
-    expect(saved?.inflights).toBeUndefined();
+    // 等待两槽收尾落盘后，磁盘 inflight 与 inflights 全部清空
+    await waitUntil(async () => {
+      const saved = await store.load();
+      return saved?.inflight === undefined && saved?.inflights === undefined;
+    });
   });
 
   it("跨会话自派活（roomPost.forwarded）抵达正在运行的子会话时，不误判为本轮 toolMessages 吞掉终稿", async () => {
