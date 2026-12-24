@@ -108,6 +108,43 @@ describe("agentTasks", () => {
     expect(tasks).toHaveLength(1);
     expect(tasks[0]!.status).toBe("running");
   });
+
+  it("传入 sessionId 时同优先级优先当前会话，跨会话的高优先级待处理仍排前面", () => {
+    const mainRun = invocation("01", { status: "running", createdAt: "2026-11-22T09:00:00.000Z" });
+    const subRun = invocation("02", {
+      status: "running",
+      sessionId: "s1",
+      createdAt: "2026-11-22T10:00:00.000Z",
+    });
+    const mainAsk = invocation("03", {
+      status: "waiting_human",
+      createdAt: "2026-11-22T11:00:00.000Z",
+    });
+    // 查看子会话 s1：s1 的执行中排在主对话的执行中前面
+    expect(
+      agentTasks([mainRun, subRun], "helper", "general", {
+        username: "rd",
+        isOwner: true,
+        sessionId: "s1",
+      }).map((task) => task.id),
+    ).toEqual(["02", "01"]);
+    // 查看主对话：主对话的执行中排在 s1 前面
+    expect(
+      agentTasks([subRun, mainRun], "helper", "general", {
+        username: "rd",
+        isOwner: true,
+        sessionId: undefined,
+      }).map((task) => task.id),
+    ).toEqual(["01", "02"]);
+    // 等你回答仍然优先级高于当前会话的执行中
+    expect(
+      agentTasks([subRun, mainAsk], "helper", "general", {
+        username: "rd",
+        isOwner: true,
+        sessionId: "s1",
+      }).map((task) => task.id),
+    ).toEqual(["03", "02"]);
+  });
 });
 
 describe("nextAgentTaskIndex", () => {

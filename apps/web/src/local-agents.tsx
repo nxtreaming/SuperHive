@@ -218,14 +218,14 @@ export type LocalAgentsState = {
    * 给本机 Agent 在这个房间换新会话：丢掉它当前的会话，下一轮带完整上下文从新会话开始，聊天记录不动。
    * 返回 true 表示已安排（它手上有任务，做完再换）；它不在线、还是不认这条消息的旧版程序、没回应时抛错
    */
-  newSession(id: string, roomId: string): Promise<boolean>;
+  newSession(id: string, roomId: string, sessionId?: string): Promise<boolean>;
   /**
    * 在 Server 所在电脑上开终端，接着 Agent 在这个房间的同一个会话（只限本机）；
    * 返回执行的命令。还没有会话、正在执行或在别的设备上时抛错，错误里带 command 时可以复制手动运行。
    */
-  openTerminal(id: string, roomId: string, force?: boolean): Promise<string>;
+  openTerminal(id: string, roomId: string, force?: boolean, sessionId?: string): Promise<string>;
   /** 接着这个会话要运行的命令（在别的设备上复制到 Server 所在电脑运行）；没有会话时为 undefined */
-  sessionCommand(id: string, roomId: string): Promise<string | undefined>;
+  sessionCommand(id: string, roomId: string, sessionId?: string): Promise<string | undefined>;
   /** 在这台电脑的访达 / 资源管理器里选中工作区里的文件（只限本机） */
   revealWorkspaceFile(roomId: string, source: string, path: string): Promise<void>;
   /** 产物 / 聊天附件：按原文件名放一份副本，用本机应用打开或在访达里选中（只限本机） */
@@ -891,11 +891,11 @@ export function useLocalAgents(
   );
 
   const newSession = useCallback(
-    async (id: string, roomId: string) => {
+    async (id: string, roomId: string, sessionId?: string) => {
       const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/new-session`, {
         method: "POST",
-        body: JSON.stringify({ roomId }),
+        body: JSON.stringify({ roomId, ...(sessionId ? { sessionId } : {}) }),
       });
       const { agent, queued } = (await response.json()) as {
         agent: LocalAgent;
@@ -908,10 +908,14 @@ export function useLocalAgents(
   );
 
   const openTerminal = useCallback(
-    async (id: string, roomId: string, force = false) => {
+    async (id: string, roomId: string, force = false, sessionId?: string) => {
       const response = await request(`/api/local/agents/${id}/terminal`, {
         method: "POST",
-        body: JSON.stringify({ roomId, ...(force ? { force } : {}) }),
+        body: JSON.stringify({
+          roomId,
+          ...(force ? { force } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        }),
       });
       return ((await response.json()) as { command: string }).command;
     },
@@ -939,9 +943,10 @@ export function useLocalAgents(
   );
 
   const sessionCommand = useCallback(
-    async (id: string, roomId: string) => {
+    async (id: string, roomId: string, sessionId?: string) => {
+      const query = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : "";
       const response = await request(
-        `/api/local/agents/${id}/session?roomId=${encodeURIComponent(roomId)}`,
+        `/api/local/agents/${id}/session?roomId=${encodeURIComponent(roomId)}${query}`,
       );
       const body = (await response.json()) as { available: boolean; command?: string };
       return body.available ? body.command : undefined;

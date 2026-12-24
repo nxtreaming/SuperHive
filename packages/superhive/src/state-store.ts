@@ -27,6 +27,54 @@ export type ToolHistory = {
   steps?: ExecutionStep[];
 };
 
+/** 单个会话槽的执行意图（主对话落顶层 inflight，子会话按 sessionScope 落 inflights） */
+export type InflightState = ToolHistory & {
+  messageIds: string[];
+  /** 同批的每条消息可以处于不同的服务端重试轮次。旧记录只按首轮恢复。 */
+  attempts?: Record<string, number>;
+  startedAt: string;
+  /** 这些提及里最小的 seq：重启后补拉原文从它之前开始，不受 lastProcessedSeq 已越过它影响 */
+  minSeq?: number;
+  /** 启动请求即将发出，尚未确认回合并处理完提前到达的工具通知。 */
+  pendingTurnStart?: true;
+  /** 含只读工具。续接时如果会话失效，不能把同一任务当成尚未执行。 */
+  toolUsed?: true;
+  /** 模型已经返回，正在交付。即使没有工具调用，进程重启也不能重新请求模型。 */
+  delivering?: true;
+  /** 本次交付对应的用量，和同一任务已结束的准备回合分开。 */
+  deliveryUsageId?: string;
+  /** 本轮期间活着的运行时子进程；重启时还有没退出的，说明旧回合可能仍在执行 */
+  runtimePids?: number[];
+  /** 这一轮开始时的工作目录：中断后若会话接不上（比如已切到新任务目录），新会话要知道去哪核对 */
+  cwd?: string;
+  /** 这一轮所在的道：中断后接着做时回到原来那一道 */
+  laneKey?: string;
+  /** 所属房间会话（"main" 或子会话 UUID） */
+  sessionScope?: string;
+};
+
+/** 单个房间会话槽绑定的会话上下文（主对话直接存于 AgentState 顶层，子会话存于 AgentState.sessions[sessionId]） */
+export type SessionSlotState = {
+  threadId?: string;
+  lane?: string;
+  workspace?: string;
+  topicSeq?: number;
+  promptContext?: {
+    threadId: string;
+    whiteboard?: PromptContextSnapshot;
+    members?: PromptContextSnapshot;
+  };
+  instructionsDigest?: string;
+  briefTurns?: number;
+  lastFullPromptAt?: string;
+  compactedSinceFull?: boolean;
+  lastTurnEndedAt?: string;
+  lastRequestAt?: string;
+  lastCacheTtlMs?: number;
+  sessionCost?: { threadId: string; usd: number };
+  sessionStats?: SessionStats;
+};
+
 export type AgentState = {
   /** 本机 Claude 的接入来源版本，绝不含凭据。 */
   claudeProfile?: string;
@@ -50,29 +98,13 @@ export type AgentState = {
   /**
    * 调用 Provider 之前先落盘的执行意图（参考 yobiru 的 write-ahead intent）。
    * 进程在执行途中退出时据此得知"结果未知"，不会在重启后盲目重跑可能有副作用的任务。
+   * 主对话保存在此字段（兼容旧版）；并行执行的子会话按子会话 ID 保存在 inflights 中。
    */
-  inflight?: ToolHistory & {
-    messageIds: string[];
-    /** 同批的每条消息可以处于不同的服务端重试轮次。旧记录只按首轮恢复。 */
-    attempts?: Record<string, number>;
-    startedAt: string;
-    /** 这些提及里最小的 seq：重启后补拉原文从它之前开始，不受 lastProcessedSeq 已越过它影响 */
-    minSeq?: number;
-    /** 启动请求即将发出，尚未确认回合并处理完提前到达的工具通知。 */
-    pendingTurnStart?: true;
-    /** 含只读工具。续接时如果会话失效，不能把同一任务当成尚未执行。 */
-    toolUsed?: true;
-    /** 模型已经返回，正在交付。即使没有工具调用，进程重启也不能重新请求模型。 */
-    delivering?: true;
-    /** 本次交付对应的用量，和同一任务已结束的准备回合分开。 */
-    deliveryUsageId?: string;
-    /** 本轮期间活着的运行时子进程；重启时还有没退出的，说明旧回合可能仍在执行 */
-    runtimePids?: number[];
-    /** 这一轮开始时的工作目录：中断后若会话接不上（比如已切到新任务目录），新会话要知道去哪核对 */
-    cwd?: string;
-    /** 这一轮所在的道：中断后接着做时回到原来那一道 */
-    laneKey?: string;
-  };
+  inflight?: InflightState;
+  /** 按子会话 UUID 分槽落盘的执行意图（并行执行时每个活跃子会话各一条） */
+  inflights?: Record<string, InflightState>;
+  /** 按子会话 UUID 各自保存的活跃会话状态（主对话直接保留在顶层字段中以兼容旧版） */
+  sessions?: Record<string, SessionSlotState>;
   /** 消息在两次执行之间排队时也要保留保护，下一轮接手或任务结束就删除。 */
   pendingTools?: Record<string, ToolHistory>;
   /** 等待本地重试的原派发轮次。即使没用过工具，也可能被后来完成的消息越过。 */
@@ -130,6 +162,8 @@ export type AgentState = {
    * 先落盘再应答，做完之前进程退出，下次启动时照样换
    */
   newSessionRequested?: string;
+  /** 按单个房间会话（"main" 或子会话 UUID）记下的换新会话请求，互不误杀其他并发会话 */
+  newSessionRequestedSessions?: Record<string, string>;
 };
 
 /** 收起来的会话：只留和这段会话绑定的状态，回到原目录时原样放回 */
@@ -303,7 +337,14 @@ export class StateStore {
         !Array.isArray(data.processedMessageIds) ||
         (data.inflight !== undefined &&
           (typeof data.inflight.executionId !== "string" ||
-            !Array.isArray(data.inflight.messageIds)))
+            !Array.isArray(data.inflight.messageIds))) ||
+        (data.inflights !== undefined &&
+          (typeof data.inflights !== "object" ||
+            data.inflights === null ||
+            Object.values(data.inflights).some(
+              (item) =>
+                !item || typeof item.executionId !== "string" || !Array.isArray(item.messageIds),
+            )))
       ) {
         throw new Error("State file has an invalid shape.");
       }

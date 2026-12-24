@@ -112,6 +112,10 @@ export const LIMITS = {
   maxTraceStepsPerEvent: 50,
 } as const;
 
+/** 房间会话归属："main"（主对话）或子会话 UUID */
+export const roomSessionScopeSchema = z.union([z.literal("main"), z.string().uuid()]);
+export type RoomSessionScope = z.infer<typeof roomSessionScopeSchema>;
+
 export const participantTypeSchema = z.enum(["human", "agent"]);
 export const participantStatusSchema = z.enum(["online", "offline", "busy"]);
 export const agentProviderSchema = z
@@ -284,6 +288,8 @@ export const participantSchema = z.object({
   quotaRefresh: z.enum(["ready", "loading", "failed"]).optional(),
   /** 房主给它换了新会话，它手上的任务做完才换（按房间；换好、断线后没有） */
   newSessionPending: z.boolean().optional(),
+  /** 房主按单个房间会话（"main" 或子会话 UUID）安排了换新会话，该会话上的任务做完再换 */
+  newSessionPendingSessions: z.array(roomSessionScopeSchema).max(64).optional(),
   /** Agent 在这个房间最近一轮实际用的模型（从用量账本取，Hive 重启后也在） */
   lastModel: agentLastModelSchema.optional(),
   /**
@@ -561,6 +567,7 @@ export const AGENT_FEATURES = {
   models: "models",
   newSession: "new-session",
   roomSessions: "room-sessions",
+  concurrentSessions: "concurrent-sessions",
   activeTurn: "active-turn",
   quotaRefresh: "quota-refresh",
   quotaPools: "quota-pools",
@@ -605,6 +612,8 @@ export const agentModelsEventSchema = z.object({
 export const agentNewSessionRequestEventSchema = z.object({
   type: z.literal("agent.new-session"),
   requestId: z.string().uuid(),
+  /** 指定只换这一个房间会话（"main" 或子会话 UUID）；省略时重置整个房间（兼容旧版） */
+  sessionId: roomSessionScopeSchema.optional(),
 });
 
 /**
@@ -615,10 +624,12 @@ export const agentNewSessionAckEventSchema = z.object({
   type: z.literal("agent.new-session.ack"),
   requestId: z.string().uuid(),
   queued: z.boolean(),
+  sessionId: roomSessionScopeSchema.optional(),
 });
 /** Bridge → Server：换新会话已生效，旧会话不再使用（排在任务后面的在换好时发；没排队的也发一次） */
 export const agentNewSessionAppliedEventSchema = z.object({
   type: z.literal("agent.new-session.applied"),
+  sessionId: roomSessionScopeSchema.optional(),
 });
 
 export const roomSwitchEventSchema = z.object({
@@ -652,13 +663,26 @@ export const messageSendEventSchema = z.object({
 });
 
 export const heartbeatEventSchema = z.object({ type: z.literal("presence.heartbeat") });
+const turnItemSchema = z.object({
+  messageId: z.string().uuid(),
+  attempt: z.number().int().positive(),
+});
 export const typingEventSchema = z.object({
   type: z.literal("agent.typing"),
   active: z.boolean(),
-  /** 当前实际执行的批次。等待自动重试时仍显示忙，但 turn 为空。 */
-  turn: z
-    .array(z.object({ messageId: z.string().uuid(), attempt: z.number().int().positive() }))
-    .max(500)
+  /** 当前实际执行的批次（兼容单会话模式）。等待自动重试时仍显示忙，但 turn 为空。 */
+  turn: z.array(turnItemSchema).max(500).optional(),
+  /**
+   * 按房间会话（"main" 或子会话 UUID）上报当前实际执行的批次。
+   * 声明了 concurrent-sessions 的 Bridge 上报此字段；旧版 Server 忽略它。
+   */
+  turnsBySession: z
+    .record(z.string(), z.array(turnItemSchema).max(500))
+    .refine(
+      (value) =>
+        Object.keys(value).length <= 64 &&
+        Object.keys(value).every((key) => roomSessionScopeSchema.safeParse(key).success),
+    )
     .optional(),
 });
 export const messageAckEventSchema = z.object({
@@ -1389,6 +1413,8 @@ export const agentSessionEventSchema = z.object({
     .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/),
   /** Provider 实际的工作目录：Claude 等按目录存会话，resume 要在同一个目录里 */
   cwd: z.string().min(1).max(4096),
+  /** 所属的房间会话（"main" 或子会话 UUID）；省略时视为 "main"（旧版 Bridge 兼容） */
+  roomSessionId: roomSessionScopeSchema.optional(),
 });
 
 /** Agent 的 Hive 工具（MCP）这一轮连上了没有：Bridge 从运行时的启动信息里得知，状态变了才发 */
@@ -2864,7 +2890,11 @@ export const renameLocalAgentRequestSchema = z.object({ name: localAgentNameSche
  * 给本机 Agent 换新会话：它在 roomId 这个房间里丢掉当前的会话，下一轮带完整上下文从新会话开始，聊天记录不动。
  * 它不在线、或还在用不认这条消息的旧版程序时拒绝（见 error.newSession.*）；它手上有任务时做完再换
  */
-export const newSessionLocalAgentRequestSchema = z.object({ roomId: roomIdSchema });
+export const newSessionLocalAgentRequestSchema = z.object({
+  roomId: roomIdSchema,
+  /** 指定只换这一个房间会话（"main" 或子会话 UUID）；省略时重置整个房间 */
+  sessionId: roomSessionScopeSchema.optional(),
+});
 /** queued：已安排，手上的任务做完再换 */
 export const localAgentNewSessionResponseSchema = z.object({
   agent: localAgentSchema,

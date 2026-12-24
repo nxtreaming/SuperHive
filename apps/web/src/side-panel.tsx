@@ -849,7 +849,14 @@ function joinDots(items: Array<ReactNode | undefined>): ReactNode {
 
 /** 访客看到的待答状态可能带姓名。先排完整状态，若放不下或被截断的摘要不足 80px，改用短标签。 */
 function MemberWork({ task }: { task: AgentTaskSummary | undefined }) {
-  const { attention, shortAttention, status, preview } = task ?? {};
+  const { attention, shortAttention, status, preview, concurrentCount, sessionTitle } = task ?? {};
+  const labelText =
+    attention ??
+    (concurrentCount && concurrentCount > 1
+      ? t("{0} 会话并行", { 0: concurrentCount })
+      : sessionTitle
+        ? `${status ?? t("正在处理")} · ${sessionTitle}`
+        : (status ?? t("正在处理")));
   const ref = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const row = ref.current;
@@ -877,7 +884,7 @@ function MemberWork({ task }: { task: AgentTaskSummary | undefined }) {
 
   return (
     <small ref={ref} className={attention ? "member-work waiting" : "member-work"}>
-      <span data-short={shortAttention}>{attention ?? status ?? t("正在处理")}</span>
+      <span data-short={shortAttention}>{labelText}</span>
       {preview && <span>{preview}</span>}
     </small>
   );
@@ -910,7 +917,10 @@ function MemberBrief({
       </span>
     );
   if (active) {
-    const status = task?.status ?? t("处理中");
+    const status =
+      task?.concurrentCount && task.concurrentCount > 1
+        ? t("{0} 会话并行", { 0: task.concurrentCount })
+        : (task?.sessionTitle ?? task?.status ?? t("处理中"));
     return task?.runningSince ? (
       <span className="member-brief optional">
         <span>{status}</span>
@@ -986,9 +996,22 @@ export type AgentTaskSummary = {
   shortAttention?: string | undefined;
   /** 正在执行的那一轮从什么时候开始 */
   runningSince?: string | undefined;
+  /** 首要任务不在当前查看的会话时，标出它所在的会话名（「主对话」或子会话标题） */
+  sessionTitle?: string | undefined;
+  /** 同时在多个房间会话中并行执行的数量（大于 1 时显示「N 会话并行」） */
+  concurrentCount?: number | undefined;
+  /** 并行执行的各个会话名称，展示在悬停提示里 */
+  sessionTitles?: string[] | undefined;
 };
 
-function memberTaskHint({ count, seq, attention }: AgentTaskSummary) {
+function memberTaskHint({
+  count,
+  seq,
+  attention,
+  sessionTitle,
+  concurrentCount,
+  sessionTitles,
+}: AgentTaskSummary) {
   const where = seq !== undefined ? `#${seq}` : "";
   const doing = attention
     ? where
@@ -997,6 +1020,20 @@ function memberTaskHint({ count, seq, attention }: AgentTaskSummary) {
     : where
       ? t("正在处理 {0}", { 0: where })
       : t("正在处理任务");
+  if (concurrentCount && concurrentCount > 1) {
+    const summary = sessionTitles?.length
+      ? sessionTitles.join(" / ")
+      : t("在 {0} 个会话并行处理中", { 0: concurrentCount });
+    return t("{0}（{1}）· 点击跳过去", {
+      0: count > 1 ? t("{0} 等 {1} 条", { 0: doing, 1: count }) : doing,
+      1: summary,
+    });
+  }
+  if (sessionTitle) {
+    return count > 1
+      ? t("在「{0}」{1} 等 {2} 条 · 点击跳过去", { 0: sessionTitle, 1: doing, 2: count })
+      : t("在「{0}」{1} · 点击跳过去", { 0: sessionTitle, 1: doing });
+  }
   return count > 1
     ? t("{0} 等 {1} 条 · 点击跳过去", { 0: doing, 1: count })
     : t("{0} · 点击跳过去", { 0: doing });

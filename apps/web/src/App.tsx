@@ -3327,6 +3327,25 @@ export function App({
     });
   }
 
+  /** 当前操作所指向的房间会话：房间有子会话时按当前视图精确到主对话或子会话，没有子会话时沿用整房请求 */
+  const activeSessionScope = sessionId ?? (currentRoom?.sessions?.length ? "main" : undefined);
+  const currentSessionKey = sessionId ?? "main";
+  const isNewSessionPending = (participant: Participant | undefined) =>
+    participant?.newSessionPending === true ||
+    Boolean(participant?.newSessionPendingSessions?.includes(currentSessionKey));
+  const isBusyInCurrentSession = (participant: Participant) => {
+    if (!activeSessionScope) return participant.status === "busy";
+    return [...room.invocations.values()].some(
+      (item) =>
+        item.roomId === currentRoomId &&
+        item.agentId === participant.id &&
+        item.sessionId === sessionId &&
+        (item.status === "running" ||
+          item.status === "cancelling" ||
+          item.status === "waiting_human"),
+    );
+  };
+
   /**
    * 在终端里接着本机 Agent 在当前房间的会话：本机直接弹出终端；在别的设备上把命令复制下来。
    * 打不开时（正在执行、只限本机）错误里带着命令的，也复制下来方便手动运行。
@@ -3334,7 +3353,7 @@ export function App({
   async function openAgentTerminal(agent: LocalAgent) {
     try {
       if (local.mode === "device") {
-        const command = await local.sessionCommand(agent.id, currentRoomId);
+        const command = await local.sessionCommand(agent.id, currentRoomId, activeSessionScope);
         if (!command) {
           setError(t("{0} 在这个房间还没有可以接着的会话。", { 0: agent.name }));
           return;
@@ -3344,7 +3363,7 @@ export function App({
         return;
       }
       try {
-        await local.openTerminal(agent.id, currentRoomId);
+        await local.openTerminal(agent.id, currentRoomId, false, activeSessionScope);
       } catch (reason) {
         // 正在执行：提醒一次，确认了照样打开
         if ((reason as { code?: string }).code !== "AGENT_BUSY") throw reason;
@@ -3355,7 +3374,7 @@ export function App({
           confirmLabel: t("仍要打开"),
         });
         if (!open) return;
-        await local.openTerminal(agent.id, currentRoomId, true);
+        await local.openTerminal(agent.id, currentRoomId, true, activeSessionScope);
       }
       setGotoNotice(t("已在终端打开 {0} 的会话；用完退出后再在房间里 @ 它。", { 0: agent.name }));
     } catch (reason) {
@@ -3371,16 +3390,26 @@ export function App({
   }
 
   /**
-   * 成员右键菜单里的「换新会话」：丢掉本机 Agent 在当前房间的会话，下一轮带完整上下文从新会话开始，
+   * 成员右键菜单里的「换新会话」：丢掉本机 Agent 在当前会话的上下文，下一轮带完整上下文从新会话开始，
    * 聊天记录不动。成功写一行提示（已安排 = 手上有任务，做完再换），失败的原因照常弹出
    */
   async function newAgentSession(agent: LocalAgent) {
     try {
-      const queued = await local.newSession(agent.id, currentRoomId);
+      const queued = await local.newSession(agent.id, currentRoomId, activeSessionScope);
+      const scopeLabel = sessionId
+        ? currentRoom?.sessions?.find((item) => item.id === sessionId)?.title
+        : undefined;
       setGotoNotice(
         queued
-          ? t("已安排：{0} 手上的任务做完就换新会话。", { 0: agent.name })
-          : t("已给 {0} 换新会话，下一轮从新会话开始。", { 0: agent.name }),
+          ? scopeLabel
+            ? t("已安排：{0} 在「{1}」的任务做完就换新会话。", { 0: agent.name, 1: scopeLabel })
+            : t("已安排：{0} 手上的任务做完就换新会话。", { 0: agent.name })
+          : scopeLabel
+            ? t("已给 {0} 在「{1}」换新会话，下一轮从新会话开始。", {
+                0: agent.name,
+                1: scopeLabel,
+              })
+            : t("已给 {0} 换新会话，下一轮从新会话开始。", { 0: agent.name }),
       );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -3550,14 +3579,15 @@ export function App({
                   ...(live
                     ? [
                         {
-                          // 丢掉它在这个房间当前的会话，下一轮从新会话开始；正在做事时做完再换
-                          label: participant.newSessionPending
+                          // 丢掉它在这个会话当前的上下文，下一轮从新会话开始；正在做事时做完再换
+                          label: isNewSessionPending(participant)
                             ? t("已安排换新会话")
                             : t("换新会话"),
-                          ...(participant.status === "busy" && !participant.newSessionPending
+                          ...(isBusyInCurrentSession(participant) &&
+                          !isNewSessionPending(participant)
                             ? { hint: t("做完任务后") }
                             : {}),
-                          disabled: !local.canManage || participant.newSessionPending === true,
+                          disabled: !local.canManage || isNewSessionPending(participant),
                           onSelect: () => void newAgentSession(agent),
                         },
                         {
@@ -4615,8 +4645,8 @@ export function App({
             ])
           }
           roomWorkspace={currentRoomWorkspace ?? undefined}
-          newSessionPending={localMember?.newSessionPending}
-          onNewSession={() => local.newSession(settingsAgent.id, currentRoomId)}
+          newSessionPending={isNewSessionPending(localMember)}
+          onNewSession={() => local.newSession(settingsAgent.id, currentRoomId, activeSessionScope)}
           onOpenTerminal={() => void openAgentTerminal(settingsAgent)}
           initialLogsOpen={settingsLogsOpen}
           onReport={() => {

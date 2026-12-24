@@ -1,5 +1,6 @@
 import {
   COMPACT_TOOLS_FEATURE,
+  CONCURRENT_SESSIONS_FEATURE,
   MCP_TOOL_STATS_FEATURE,
   QUOTA_POOLS_FEATURE,
   QUOTA_REFRESH_FEATURE,
@@ -143,8 +144,8 @@ export type RoomClientHandlers = {
   /** 网页要看这台电脑上能用的模型：查好后用 reportModels 回 */
   onModelsRequest?: (requestId: string, refresh: boolean) => void;
   onMcpToolStats?: (count: number, bytes: number) => void;
-  /** 房主给它换新会话（agent.new-session）：查好后用 reportNewSessionAck 回 */
-  onNewSession?: (requestId: string) => void;
+  /** 房主给它换新会话（agent.new-session）：查好后用 reportNewSessionAck 回；sessionId 省略时重置整个房间 */
+  onNewSession?: (requestId: string, sessionId?: string) => void;
   onGitPublish?: (request: Extract<ServerEvent, { type: "git.publish" }>) => Promise<GitHandoff>;
   onQuotaRefresh?: () => Promise<AgentQuotaEvent["quota"] | undefined>;
   onError: (error: Error) => void;
@@ -201,14 +202,17 @@ export class RoomClient {
   private quota?: AgentQuotaEvent;
   /** 只保留最近一次查询，收到服务端确认后才能用于补报。 */
   private quotaRequest: AgentQuotaResultEvent | undefined;
-  /** 换新会话已生效、还没告诉服务端（发出去时没连上） */
+  /** 换新会话已生效、还没告诉服务端（发出去时没连上）：整房重置或按单个会话重置 */
   private newSessionAppliedUnsent = false;
+  private readonly newSessionAppliedSessions = new Set<string>();
   /** 服务端认 agent.new-session.applied（旧版服务端不认，发了会被当成无效请求） */
   private serverAcceptsNewSession = false;
+  /** 服务端支持跨子会话并发（turnsBySession、分会话 agent.session / agent.new-session） */
+  private serverSupportsConcurrentSessions = false;
   /** 上次知道的 Hive 工具状态：状态变了才发，重连后补发连不上的情况 */
   private hiveTools: { hive: "connected" | "unavailable"; detail?: string } | undefined;
-  /** 这个房间当前的 Provider 会话：重连后再报一次 */
-  private session?: { sessionId: string; cwd: string };
+  /** 这个房间各会话当前的 Provider 会话（按房间会话归属索引）：重连后再报一次 */
+  private readonly sessions = new Map<string, { sessionId: string; cwd: string }>();
   /** 正在干活：重连后服务端会把状态重置成在线，要再报一次，否则成员列表显示空闲、对话流里却还在执行 */
   private typing: AgentTypingEvent = { type: "agent.typing", active: false };
   /** 房主暂停了这个访客 Agent：重连拉长间隔，直到重新加入成功 */
@@ -237,9 +241,27 @@ export class RoomClient {
     this.pending.clear();
   }
 
-  setTyping(active: boolean, turn?: AgentTypingEvent["turn"]): void {
-    this.typing = { type: "agent.typing", active, ...(turn ? { turn } : {}) };
-    this.sendRaw(this.typing);
+  setTyping(
+    active: boolean,
+    turn?: AgentTypingEvent["turn"],
+    turnsBySession?: AgentTypingEvent["turnsBySession"],
+  ): void {
+    this.typing = {
+      type: "agent.typing",
+      active,
+      ...(turn ? { turn } : {}),
+      ...(turnsBySession ? { turnsBySession } : {}),
+    };
+    this.sendRaw(this.wireTyping());
+  }
+
+  private wireTyping(): AgentTypingEvent {
+    if (this.serverSupportsConcurrentSessions || !this.typing.turnsBySession) return this.typing;
+    return {
+      type: "agent.typing",
+      active: this.typing.active,
+      ...(this.typing.turn ? { turn: this.typing.turn } : {}),
+    };
   }
 
   /** OPEN 只说明本地还可以写，支持确认的服务端收到终态后才允许出队。 */
@@ -300,10 +322,20 @@ export class RoomClient {
   }
 
   /** 报告这个房间当前用的 Provider 会话，人可以在终端里 resume 接着它；服务端不支持就只记下 */
-  reportSession(sessionId: string, cwd: string): void {
-    if (this.session?.sessionId === sessionId && this.session.cwd === cwd) return;
-    this.session = { sessionId, cwd };
-    if (this.serverAcceptsSession) this.sendRaw({ type: "agent.session", sessionId, cwd });
+  reportSession(sessionId: string, cwd: string, roomSessionId?: string): void {
+    const scope = roomSessionId ?? "main";
+    const existing = this.sessions.get(scope);
+    if (existing?.sessionId === sessionId && existing.cwd === cwd) return;
+    this.sessions.set(scope, { sessionId, cwd });
+    if (this.serverAcceptsSession) {
+      if (scope !== "main" && !this.serverSupportsConcurrentSessions) return;
+      this.sendRaw({
+        type: "agent.session",
+        sessionId,
+        cwd,
+        ...(this.serverSupportsConcurrentSessions && roomSessionId ? { roomSessionId } : {}),
+      });
+    }
   }
 
   /**
@@ -475,6 +507,10 @@ export class RoomClient {
     return this.serverConfirmsReports;
   }
 
+  get supportsConcurrentSessions(): boolean {
+    return this.serverSupportsConcurrentSessions;
+  }
+
   /** TCP 已接通不代表已经恢复了撤回和停止状态。调用方在挑选回复对象之前也要等。 */
   async waitForSnapshot(): Promise<void> {
     const socket = this.socket;
@@ -624,9 +660,20 @@ export class RoomClient {
       this.serverSupportsApprovalContext = event.features?.includes("approval-context") === true;
       this.serverAcceptsSession = event.features?.includes("session") === true;
       this.serverAcceptsNewSession = event.features?.includes("new-session") === true;
+      this.serverSupportsConcurrentSessions =
+        event.features?.includes(CONCURRENT_SESSIONS_FEATURE) === true;
       this.sendNewSessionApplied();
-      if (this.serverAcceptsSession && this.session) {
-        this.sendRaw({ type: "agent.session", ...this.session });
+      if (this.serverAcceptsSession) {
+        for (const [scope, entry] of this.sessions) {
+          if (scope !== "main" && !this.serverSupportsConcurrentSessions) continue;
+          this.sendRaw({
+            type: "agent.session",
+            ...entry,
+            ...(this.serverSupportsConcurrentSessions && scope !== "main"
+              ? { roomSessionId: scope }
+              : {}),
+          });
+        }
       }
       // 降级重连也不能向只接受单一额度池的 Server 补发多池快照。
       this.serverAcceptsQuota =
@@ -639,7 +686,7 @@ export class RoomClient {
       if (this.serverAcceptsTools && this.hiveTools?.hive === "unavailable") {
         this.sendRaw({ type: "agent.tools", ...this.hiveTools });
       }
-      if (this.typing.active) this.sendRaw(this.typing);
+      if (this.typing.active) this.sendRaw(this.wireTyping());
       const own = new Map(
         event.invocations?.filter((i) => i.agentId === event.self.id).map((i) => [i.messageId, i]),
       );
@@ -793,7 +840,7 @@ export class RoomClient {
       return;
     }
     if (event.type === "agent.new-session") {
-      this.handlers.onNewSession?.(event.requestId);
+      this.handlers.onNewSession?.(event.requestId, event.sessionId);
       return;
     }
     if (event.type === "message.deleted") {
@@ -846,26 +893,44 @@ export class RoomClient {
   }
 
   /** 回 agent.new-session：queued 表示手上有任务在做，做完再换（这期间旧会话还在用） */
-  reportNewSessionAck(requestId: string, queued: boolean): void {
-    this.sendRaw({ type: "agent.new-session.ack", requestId, queued });
+  reportNewSessionAck(requestId: string, queued: boolean, sessionId?: string): void {
+    this.sendRaw({
+      type: "agent.new-session.ack",
+      requestId,
+      queued,
+      ...(this.serverSupportsConcurrentSessions && sessionId ? { sessionId } : {}),
+    });
   }
 
   /**
    * 换新会话已生效：旧会话不再使用，重连后也不再把它报上去。当时没连上（比如启动时补上一次没做完的
    * 换新会话）就记着，拿到快照后补发，不然服务端一直留着旧会话的入口
    */
-  reportNewSessionApplied(): void {
-    delete this.session;
-    this.newSessionAppliedUnsent = true;
+  reportNewSessionApplied(sessionId?: string): void {
+    if (sessionId) {
+      this.sessions.delete(sessionId);
+      this.newSessionAppliedSessions.add(sessionId);
+    } else {
+      this.sessions.clear();
+      this.newSessionAppliedSessions.clear();
+      this.newSessionAppliedUnsent = true;
+    }
     this.sendNewSessionApplied();
   }
 
   /** 加入成功（收到快照）后、服务端认这条、连着才发；排在补报会话之前，免得刚报上的新会话被当成旧会话清掉 */
   private sendNewSessionApplied(): void {
     // 要等加入成功：刚重连、快照还没到的那一段，认不认还是上一条连接留下的；这次加入要是被拒，发出去就白发了
-    if (!this.joined || !this.newSessionAppliedUnsent || !this.serverAcceptsNewSession) return;
-    // 发出去了才清标记：没连上（正在关）就留着，下次拿到快照再发
-    if (this.sendRaw({ type: "agent.new-session.applied" })) this.newSessionAppliedUnsent = false;
+    if (!this.joined || !this.serverAcceptsNewSession) return;
+    if (this.newSessionAppliedUnsent) {
+      if (this.sendRaw({ type: "agent.new-session.applied" })) this.newSessionAppliedUnsent = false;
+    }
+    if (!this.serverSupportsConcurrentSessions) return;
+    for (const sessionId of [...this.newSessionAppliedSessions]) {
+      if (this.sendRaw({ type: "agent.new-session.applied", sessionId })) {
+        this.newSessionAppliedSessions.delete(sessionId);
+      }
+    }
   }
 
   /** 发出去了返回 true；没连上就什么都不发，返回 false */

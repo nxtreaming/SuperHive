@@ -4899,6 +4899,7 @@ export class HiveDatabase {
           .run(name, oldKey);
       for (const table of [
         "managed_worktree_focus",
+        "managed_worktree_session_focus",
         "incident_dispatches",
         "incident_lessons",
         "rule_proposals",

@@ -684,12 +684,16 @@ export function useRoomWorkspace({
     );
     const byName = new Map<string, Invocation[]>();
     for (const name of new Set(all.map((invocation) => invocation.agentName.toLocaleLowerCase()))) {
-      const tasks = agentTasks(all, name, currentRoomId, { username, isOwner });
+      const tasks = agentTasks(all, name, currentRoomId, { username, isOwner, sessionId });
       if (tasks.length) byName.set(name, tasks);
     }
     return byName;
-  }, [activeInvocations, room.invocations, currentRoomId, username, isOwner]);
+  }, [activeInvocations, room.invocations, currentRoomId, username, isOwner, sessionId]);
   const lastAgentTaskRef = useRef<{ agent: string; id: string; at: number } | undefined>(undefined);
+  function sessionTitleOf(targetSessionId: string | undefined): string {
+    if (!targetSessionId) return t("主对话");
+    return currentRoom?.sessions?.find((item) => item.id === targetSessionId)?.title || t("子会话");
+  }
   function agentTaskSummary(name: string) {
     const tasks = agentTasksByName.get(name.toLocaleLowerCase());
     if (!tasks) return undefined;
@@ -698,7 +702,7 @@ export function useRoomWorkspace({
     const awaits =
       attention === "question" ? answerAwaits(first, { username, isOwner }) : undefined;
     const trigger =
-      messages.find((message) => message.id === first.messageId) ??
+      room.messages.find((message) => message.id === first.messageId) ??
       invocationMessages.get(first.messageId);
     // 一条消息分派给多个人时，优先展示这个名字之后的文字。
     const parts =
@@ -713,6 +717,16 @@ export function useRoomWorkspace({
       next && !next.mention && next.text.trim()
         ? next.text
         : parts.find((part) => !part.mention && part.text.trim())?.text;
+    const runningSessions: Array<string | undefined> = [];
+    for (const item of tasks) {
+      if (!isRunningTask(item)) continue;
+      if (!runningSessions.includes(item.sessionId)) runningSessions.push(item.sessionId);
+    }
+    const concurrentCount = runningSessions.length;
+    const sessionTitle =
+      first.sessionId !== sessionId ? sessionTitleOf(first.sessionId) : undefined;
+    const sessionTitles =
+      concurrentCount > 1 ? runningSessions.map((id) => sessionTitleOf(id)) : undefined;
     return {
       count: tasks.length,
       seq: trigger?.seq,
@@ -723,6 +737,8 @@ export function useRoomWorkspace({
           : first.status === "cancelling"
             ? t("停止中")
             : t("执行中"),
+      ...(sessionTitle ? { sessionTitle } : {}),
+      ...(concurrentCount > 1 ? { concurrentCount, sessionTitles } : {}),
       // 停下在等人：悬停提示写明是等你回答、等你放行还是等你决定（访客看别人的提问写「等 Bob 回答」）
       ...(attention
         ? {
@@ -769,13 +785,15 @@ export function useRoomWorkspace({
       locateAttention(task, messageSeq);
       return;
     }
-    // 正在执行：跳到对话流里触发消息下面那张执行过程卡片；卡片还没挂上（触发消息在渲染窗口外）时先跳到触发消息，
-    // 卡片就在它下面，跟着一起闪
+    // 正在执行：当前会话内直接跳到过程卡；跨会话或卡片还没挂上时先切到目标会话并跳到触发消息，卡片跟着闪
     if (isRunningTask(task)) {
-      if (jump.jumpToProcess(task.id)) return;
+      if (task.sessionId === sessionId && jump.jumpToProcess(task.id)) return;
       jump.flashOrigin({ invocationIds: [task.id] });
     }
-    if (messageSeq !== undefined && !messages.some((message) => message.id === task.messageId)) {
+    if (
+      messageSeq !== undefined &&
+      !room.messages.some((message) => message.id === task.messageId)
+    ) {
       void locateMessage({ messageId: task.messageId, messageSeq });
     } else {
       jumpToMessage(task.messageId);
@@ -1466,8 +1484,10 @@ export function RoomWorkspace({
                     messageList={scroll.shadowHost}
                     participants={participants}
                     invocations={invocations}
+                    roomInvocations={room.invocations}
                     messages={messages}
                     roomId={currentRoomId}
+                    sessionId={sessionNav?.id}
                     username={username}
                     isOwner={isOwner}
                     jump={jump}

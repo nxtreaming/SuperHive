@@ -475,6 +475,10 @@ describe("彻底删除房间", () => {
       "INSERT INTO managed_worktree_focus(room_id, agent_name, worktree_id) VALUES('scratch', 'worker', ?)",
       worktreeId,
     );
+    insert(
+      "INSERT INTO managed_worktree_session_focus(room_id, agent_name, session_scope, worktree_id) VALUES('scratch', 'worker', 'sess-1', ?)",
+      worktreeId,
+    );
     insert("INSERT INTO managed_worktree_preferences(room_id, auto_cleanup) VALUES('scratch', 1)");
     insert(
       "INSERT INTO managed_worktree_cleanup(id, record) VALUES(?, ?)",
@@ -602,6 +606,7 @@ describe("彻底删除房间", () => {
         "mail_mailboxes",
         "managed_worktree_focus",
         "managed_worktree_preferences",
+        "managed_worktree_session_focus",
         "messages",
         "participants",
         "read_positions",

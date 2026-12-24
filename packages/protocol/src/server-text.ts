@@ -1057,6 +1057,7 @@ export const serverTexts = {
 
   /* ---------- 操作名（嵌进错误提示里） ---------- */
   "action.createRoom": { zh: "新建房间", en: "create rooms" },
+  "action.createSession": { zh: "新建子会话", en: "create sub-sessions" },
   "action.postToRoom": { zh: "到别的房间派活", en: "post tasks to other rooms" },
   "action.mail": { zh: "用房主的邮箱", en: "use the owner's mailbox" },
   "action.imGroupPost": { zh: "把消息发到飞书群", en: "post messages to Feishu groups" },
@@ -2515,6 +2516,38 @@ export const serverTexts = {
   "error.session.missing": {
     zh: "这个子话题已不存在。",
     en: "This session no longer exists.",
+  },
+  "error.session.targetAmbiguous": {
+    zh: "#{room} 里有多个叫「{session}」的未归档子会话：{candidates}。请改用子会话 ID 重试。",
+    en: 'Multiple open sub-sessions in #{room} match "{session}": {candidates}. Retry using the sub-session ID.',
+  },
+  "error.session.targetNotFound": {
+    zh: "#{room} 里找不到未归档的子会话「{session}」。当前可用的子会话：{candidates}（主对话填 main）。",
+    en: 'No open sub-session named "{session}" in #{room}. Available sub-sessions: {candidates} (use "main" for the main timeline).',
+  },
+  "error.session.targetNoneAvailable": {
+    zh: "#{room} 里还没有未归档的子会话（找不到「{session}」）；主对话填 main，或先用 hive_session_create 新建。",
+    en: 'No open sub-sessions exist in #{room} ("{session}" not found). Use "main" for the main timeline, or create one with hive_session_create.',
+  },
+  "error.session.samePost": {
+    zh: "不能用 hive_room_post 发到当前正在执行的同一会话；当前会话内请直接用 hive_message_send 或 hive_invoke。",
+    en: "Can't use hive_room_post to post to the same session you're currently running in. Use hive_message_send or hive_invoke instead.",
+  },
+  "error.session.remoteUnsupported": {
+    zh: "别的 Hive 上的房间暂不支持指定子会话 session；去掉 session 参数发到对方主对话，或换本机房间。",
+    en: "Posting to a specific sub-session on another Hive isn't supported yet. Omit session to post to their main timeline, or target a local room.",
+  },
+  "error.session.sourceInvalid": {
+    zh: "sourceMessageId 必须是本房间内存在且未撤回的消息 ID。",
+    en: "sourceMessageId must be an existing, non-recalled message ID in this room.",
+  },
+  "error.session.titleInvalid": {
+    zh: "子会话标题不能为空，且不超过 80 个字符。",
+    en: "Sub-session title must be 1–80 characters.",
+  },
+  "error.mcp.sessionHeaderRequired": {
+    zh: "当前有多个子会话并发执行，MCP 请求缺少 X-Hive-Session 归属头，已拒绝。",
+    en: "Multiple sub-sessions are running concurrently; MCP request rejected because X-Hive-Session header is missing.",
   },
   "error.session.changed": {
     zh: "子话题的消息有变化，请查看后再删除。",

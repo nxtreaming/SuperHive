@@ -892,6 +892,15 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       provider,
       access,
     });
+    const maxConcurrentSessions =
+      provider === "openclaw"
+        ? 1
+        : maxConcurrentSessionsFromEnv(process.env.HIVE_MAX_CONCURRENT_SESSIONS);
+    const responderFor = (directory: string, sessionScope = "main") =>
+      buildResponder(
+        provider === "openclaw" ? hive : { ...hive, session: sessionScope },
+        directory,
+      );
     return new AgentBridge(
       {
         serverUrl: serverUrl!,
@@ -927,12 +936,20 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         ...(process.env.HIVE_SUPERVISOR_PID ? { onShutdown: () => shutdownOnRequest() } : {}),
         ...(settingsFile ? { settingsFile } : {}),
         ...(remote ? { remote } : {}),
+        ...(provider !== "openclaw"
+          ? {
+              createResponder: (directory: string, sessionScope: string) =>
+                responderFor(directory, sessionScope),
+            }
+          : {}),
+        tuning: { maxConcurrentSessions },
         ...(gitProject
           ? {
               gitProject,
               taskWorkspace: {
                 resolve: async () => undefined,
-                responder: (directory: string) => buildResponder(hive, directory),
+                responder: (directory: string, sessionScope?: string) =>
+                  responderFor(directory, sessionScope),
               },
             }
           : settingsFile &&
@@ -948,13 +965,14 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
                     onNotice?: TaskWorkspaceNoticeSink,
                     options?: TaskWorkspaceLookupOptions,
                   ) => resolveTaskWorkspaces(hive, messageIds, undefined, onNotice, options),
-                  responder: (directory: string) => buildResponder(hive, directory),
+                  responder: (directory: string, sessionScope?: string) =>
+                    responderFor(directory, sessionScope),
                 },
               }
             : {}),
       },
       store,
-      buildResponder(hive, workspace.cwd),
+      responderFor(workspace.cwd, "main"),
     );
   }
 
@@ -1179,6 +1197,12 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
 export function claudeKeepAliveMs(value: string | undefined): number {
   const parsed = value === undefined || value.trim() === "" ? NaN : Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 10 * 60_000;
+}
+
+/** 同一 Agent 跨子会话默认并发上限 3（可通过 HIVE_MAX_CONCURRENT_SESSIONS 配置，范围 1–16） */
+export function maxConcurrentSessionsFromEnv(value: string | undefined): number {
+  const parsed = value === undefined || value.trim() === "" ? NaN : Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 1 ? Math.min(parsed, 16) : 3;
 }
 
 /**

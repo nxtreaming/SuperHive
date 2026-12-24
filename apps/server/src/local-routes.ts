@@ -76,6 +76,7 @@ import {
   type UpdateIncidentSettingsRequest,
   updateRuntimeCredentialsRequestSchema,
   newSessionLocalAgentRequestSchema,
+  roomSessionScopeSchema,
 } from "@superhive/protocol";
 import QRCode from "qrcode";
 import { HiveError } from "./database.js";
@@ -289,13 +290,18 @@ export type LocalRoomActions = {
   agentSession?: (
     roomId: string,
     agentName: string,
+    sessionScope?: string,
   ) => { sessionId: string; cwd: string; busy: boolean } | undefined;
   /**
    * 房主给本机 Agent 在这个房间里换新会话：丢掉它当前的会话，下一轮带完整上下文从新会话开始，聊天记录不动。
    * 不下线、不重启进程；queued 表示它手上有任务、做完再换。它不在线、还在用不认这条消息的旧版程序、
    * 没回应时抛 HiveError（AGENT_NEW_SESSION_*）
    */
-  newAgentSession?: (roomId: string, agentName: string) => Promise<{ queued: boolean }>;
+  newAgentSession?: (
+    roomId: string,
+    agentName: string,
+    sessionScope?: string,
+  ) => Promise<{ queued: boolean }>;
   /** 在这台电脑上开终端执行命令；测试里替换掉 */
   openTerminal?: (command: string) => Promise<void>;
   spawnRuntimeLogin?: RuntimeLoginSpawner;
@@ -1468,7 +1474,11 @@ export function registerLocalAgentRoutes(
       try {
         if (!rooms.newAgentSession) throw new Error("newAgentSession unavailable");
         const agent = supervisor!.get(request.params.id);
-        const { queued } = await rooms.newAgentSession(parsed.data.roomId, agent.name);
+        const { queued } = await rooms.newAgentSession(
+          parsed.data.roomId,
+          agent.name,
+          parsed.data.sessionId,
+        );
         audit(
           request,
           caller,
@@ -1629,9 +1639,9 @@ export function registerLocalAgentRoutes(
   }
 
   /** 这个 Agent 在房间里的会话：能不能在终端里接着它、用什么命令 */
-  function sessionFor(id: string, roomId: string | undefined) {
+  function sessionFor(id: string, roomId: string | undefined, sessionScope?: string) {
     const agent = supervisor!.get(id);
-    const session = roomId ? rooms.agentSession?.(roomId, agent.name) : undefined;
+    const session = roomId ? rooms.agentSession?.(roomId, agent.name, sessionScope) : undefined;
     // 终端只知道 CLI 全局配置，不能在那里把独立会话交给另一个供应商。
     const command =
       session &&
@@ -1647,12 +1657,21 @@ export function registerLocalAgentRoutes(
     return { agent, session, command };
   }
 
-  app.get<{ Params: { id: string }; Querystring: { roomId?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { roomId?: string; sessionId?: string } }>(
     "/api/local/agents/:id/session",
     async (request, reply) => {
       if (!authorize(request, reply)) return reply;
       try {
-        const { session, command } = sessionFor(request.params.id, request.query.roomId);
+        const sessionScope =
+          typeof request.query.sessionId === "string" &&
+          roomSessionScopeSchema.safeParse(request.query.sessionId).success
+            ? request.query.sessionId
+            : undefined;
+        const { session, command } = sessionFor(
+          request.params.id,
+          request.query.roomId,
+          sessionScope,
+        );
         return session && command
           ? {
               available: true,
@@ -1672,39 +1691,44 @@ export function registerLocalAgentRoutes(
    * 在这台电脑上开终端，接着 Agent 在这个房间的同一个会话（只限本机）。
    * 它正在执行时不开：两边同时写一个会话会把上下文搅乱。
    */
-  app.post<{ Params: { id: string }; Body: { roomId?: unknown; force?: unknown } }>(
-    "/api/local/agents/:id/terminal",
-    async (request, reply) => {
-      const caller = authorize(request, reply, "here");
-      if (!caller) return reply;
-      const roomId = typeof request.body?.roomId === "string" ? request.body.roomId : undefined;
-      try {
-        const { agent, session, command } = sessionFor(request.params.id, roomId);
-        if (!session || !command) {
-          return reply.code(409).send({
-            ...errorText(serverText("error.terminal.noSession", { agent: agent.name })),
-            code: "SESSION_UNAVAILABLE",
-          });
-        }
-        // 执行中也能打开（人想看它做到哪了），只是先提醒一次，确认后带 force 再来
-        if (session.busy && request.body?.force !== true) {
-          return reply.code(409).send({
-            ...errorText(serverText("error.terminal.agentBusy", { agent: agent.name })),
-            code: "AGENT_BUSY",
-            command,
-          });
-        }
-        await (rooms.openTerminal ?? openTerminal)(command);
-        audit(request, caller, { key: "im.audit.terminalOpened", params: { name: agent.name } });
-        return { opened: true, command };
-      } catch (error) {
-        if (error instanceof Error && !(error instanceof HiveError)) {
-          return reply.code(500).send({ error: error.message, code: "TERMINAL_FAILED" });
-        }
-        return fail(reply, error);
+  app.post<{
+    Params: { id: string };
+    Body: { roomId?: unknown; force?: unknown; sessionId?: unknown };
+  }>("/api/local/agents/:id/terminal", async (request, reply) => {
+    const caller = authorize(request, reply, "here");
+    if (!caller) return reply;
+    const roomId = typeof request.body?.roomId === "string" ? request.body.roomId : undefined;
+    const sessionScope =
+      typeof request.body?.sessionId === "string" &&
+      roomSessionScopeSchema.safeParse(request.body.sessionId).success
+        ? request.body.sessionId
+        : undefined;
+    try {
+      const { agent, session, command } = sessionFor(request.params.id, roomId, sessionScope);
+      if (!session || !command) {
+        return reply.code(409).send({
+          ...errorText(serverText("error.terminal.noSession", { agent: agent.name })),
+          code: "SESSION_UNAVAILABLE",
+        });
       }
-    },
-  );
+      // 执行中也能打开（人想看它做到哪了），只是先提醒一次，确认后带 force 再来
+      if (session.busy && request.body?.force !== true) {
+        return reply.code(409).send({
+          ...errorText(serverText("error.terminal.agentBusy", { agent: agent.name })),
+          code: "AGENT_BUSY",
+          command,
+        });
+      }
+      await (rooms.openTerminal ?? openTerminal)(command);
+      audit(request, caller, { key: "im.audit.terminalOpened", params: { name: agent.name } });
+      return { opened: true, command };
+    } catch (error) {
+      if (error instanceof Error && !(error instanceof HiveError)) {
+        return reply.code(500).send({ error: error.message, code: "TERMINAL_FAILED" });
+      }
+      return fail(reply, error);
+    }
+  });
 
   /**
    * 产物和聊天里的附件：用本机应用打开，或在访达 / 资源管理器里选中（只限本机房主）。

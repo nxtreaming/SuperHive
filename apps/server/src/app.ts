@@ -29,7 +29,13 @@ import {
 } from "@superhive/protocol";
 import { errorText, hiveErrorBody, wsText } from "./texts.js";
 import { safeLogDetail, withSafeErrorLogging } from "./log-safety.js";
-import { resolveRoom, roomCandidatesText, roomsNamedLike } from "./room-lookup.js";
+import {
+  resolveRoom,
+  resolveSession,
+  roomCandidatesText,
+  roomsNamedLike,
+  sessionsNamedLike,
+} from "./room-lookup.js";
 import { observeRuntime } from "./runtime-observation.js";
 import { feedbackInfo, hostDiagnostics } from "./feedback-info.js";
 import type { NpmUpdates } from "./npm-updates.js";
@@ -123,6 +129,7 @@ import {
   isTaskDirectoryEntry,
   AGENT_FEATURES,
   COMPACT_TOOLS_FEATURE,
+  roomSessionScopeSchema,
   runtimeReasoningEfforts,
   type RemoteAgentState,
   countsAsUnread,
@@ -151,6 +158,7 @@ import {
   createHiveMcpServer,
   observeMcpToolList,
   type AttachmentReadResult,
+  type CreateSessionResult,
   type InboxDigest,
   type IncidentToolReport,
   type PostToRoomResult,
@@ -350,6 +358,8 @@ type Connection = {
   features?: string[] | undefined;
   /** 当前连接实际在执行的消息及派发轮次。空表表示没有执行批次，旧 Bridge 不上报。 */
   turn?: Map<string, number>;
+  /** 按房间会话（"main" 或子会话 UUID）记录当前实际在执行的消息及派发轮次（并发 Bridge 上报）。 */
+  turnsBySession?: Map<string, Map<string, number>>;
   /** 还在加入队列里排着的消息数：加入完成前收到的消息跟在后面按顺序处理 */
   queued?: number;
   /** 经「接入远端 Agent」的长连接进来的：只能用 Hive 交给这个远端的那份凭证加入（tunnelSession 是它的会话） */
@@ -1667,7 +1677,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 后台连接没进 onlineByName、没改过在线状态：断开时也不碰
     if (!participant || connection.background) return;
     // 说好做完手上的任务再换新会话，它却先断线了：成员里不再标「已安排」（Bridge 那边记着，照样会换）
-    if (pendingNewSessions.get(participant.id) === connection) {
+    if (pendingNewSessions.get(participant.id)?.connection === connection) {
       pendingNewSessions.delete(participant.id);
       if (!shuttingDown)
         broadcast(participant.roomId, {
@@ -1717,10 +1727,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     options.agentNewSessionTimeoutMs ?? 10_000,
   );
   /**
-   * 已回「手上有任务，做完再换」的 Agent（成员 ID → 回话的那条连接）。成员信息里标出来，
+   * 已回「手上有任务，做完再换」的 Agent（成员 ID → 连接与待换会话）。成员信息里标出来，
    * 换好（agent.new-session.applied）、开新话题、断线后清掉
    */
-  const pendingNewSessions = new Map<string, Connection>();
+  const pendingNewSessions = new Map<
+    string,
+    { connection: Connection; all: boolean; sessions: Set<string> }
+  >();
 
   /** 给它发 agent.new-session：凭房主凭据接入（本机 Agent 用 join token），而且 Bridge 认这条消息 */
   function acceptsNewSession(connection: Connection): boolean {
@@ -2893,21 +2906,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         );
       return resolveInside(await userFsPromises.realpath(root), file);
     },
-    agentSession: (roomId, agentName) => {
+    agentSession: (roomId, agentName, sessionScope = "main") => {
       const agent = database.findParticipant(roomId, agentName);
-      const session = agent ? agentSessions.get(agent.id) : undefined;
+      const session = agent ? agentSessions.get(agent.id)?.get(sessionScope) : undefined;
       if (!agent || !session) return undefined;
+      const conn = onlineAgent(roomId, agentName);
+      const concurrent = conn?.features?.includes(AGENT_FEATURES.concurrentSessions) === true;
+      const targetSessionId = sessionScope === "main" ? undefined : sessionScope;
+      const matchesScope = (item: Invocation) => !concurrent || item.sessionId === targetSessionId;
       // 排队中的也算：它马上会开始，终端开着就成了两边同时写一个会话
       const busy =
-        database.listExecutingInvocations(agent.id).length > 0 ||
+        database.listExecutingInvocations(agent.id).some(matchesScope) ||
         database
           .listInvocations(roomId)
-          .some((item) => item.agentId === agent.id && item.status === "queued");
+          .some(
+            (item) => item.agentId === agent.id && item.status === "queued" && matchesScope(item),
+          );
       return { ...session, busy };
     },
     isLocal,
     /** 房主给本机 Agent 在这个房间里换新会话：Bridge 确认后返回，queued 表示它手上有任务、做完再换 */
-    newAgentSession: async (roomId: string, agentName: string) => {
+    newAgentSession: async (roomId: string, agentName: string, sessionScope?: string) => {
       if (!database.getRoom(roomId))
         throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
       const participant = database.findParticipant(roomId, agentName);
@@ -2931,10 +2950,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             agent: agentName,
           }),
         );
+      const scoped =
+        sessionScope && target.features?.includes(AGENT_FEATURES.concurrentSessions)
+          ? sessionScope
+          : undefined;
       try {
         return {
           queued: await newSessionRequests.request(target, (requestId) =>
-            send(target.socket, { type: "agent.new-session", requestId }),
+            send(target.socket, {
+              type: "agent.new-session",
+              requestId,
+              ...(scoped ? { sessionId: scoped } : {}),
+            }),
           ),
         };
       } catch (error) {
@@ -3146,7 +3173,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     const context = contextOf(participant);
     const lastModel = lastModelOf(participant);
-    const newSessionPending = pendingNewSessions.has(participant.id);
+    const pendingEntry = pendingNewSessions.get(participant.id);
+    const newSessionPending = pendingEntry?.all === true;
+    const newSessionPendingSessions =
+      pendingEntry && pendingEntry.sessions.size > 0 ? [...pendingEntry.sessions] : undefined;
     const outdated =
       localAgents?.outdatedByName(participant.username) ??
       isAgentOutdated(version, localAgents?.currentCodeVersion(), false);
@@ -3157,7 +3187,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       !hiveTools &&
       !context &&
       !lastModel &&
-      !newSessionPending
+      !newSessionPending &&
+      !newSessionPendingSessions
     ) {
       return participant;
     }
@@ -3170,6 +3201,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(lastModel ? { lastModel } : {}),
       ...(outdated ? { outdated: true } : {}),
       ...(newSessionPending ? { newSessionPending: true } : {}),
+      ...(newSessionPendingSessions ? { newSessionPendingSessions } : {}),
     };
   }
 
@@ -3686,8 +3718,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   }
 
-  /** Agent 在各房间当前的 Provider 会话（按房间里的成员 ID）：本机房主可以在终端里接着它 */
-  const agentSessions = new Map<string, { sessionId: string; cwd: string }>();
+  /** Agent 在各房间各会话当前的 Provider 会话（成员 ID → 房间会话归属 → Provider 会话）：本机房主可以在终端里接着它 */
+  const agentSessions = new Map<string, Map<string, { sessionId: string; cwd: string }>>();
 
   /**
    * Agent 在各房间最近一轮结束时的上下文和缓存（按成员 ID），从用量上报算出，成员列表显示。
@@ -3706,9 +3738,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /** 开新话题或清空房间后，Agent 下一轮从新会话开始：旧会话不再能在终端里接着 */
-  function forgetAgentSessions(roomId: string): void {
-    for (const participantId of [...agentSessions.keys()]) {
-      if (database.getParticipant(participantId)?.roomId === roomId) {
+  function forgetAgentSessions(roomId: string, sessionScope?: string): void {
+    for (const [participantId, byScope] of [...agentSessions.entries()]) {
+      if (database.getParticipant(participantId)?.roomId !== roomId) continue;
+      if (sessionScope) {
+        byScope.delete(sessionScope);
+        if (byScope.size === 0) agentSessions.delete(participantId);
+      } else {
         agentSessions.delete(participantId);
       }
     }
@@ -3716,20 +3752,46 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // （清空房间时话题分隔还没写进去）
     for (const participant of database.listParticipants(roomId)) {
       if (participant.type !== "agent") continue;
-      const had = agentContexts.get(participant.id);
-      agentContexts.set(participant.id, null);
+      const had =
+        !sessionScope || sessionScope === "main" ? agentContexts.get(participant.id) : null;
+      if (!sessionScope || sessionScope === "main") agentContexts.set(participant.id, null);
       // 话题都换了，会话本来就要丢：不用再按「已安排换新会话」显示
-      const pending = pendingNewSessions.delete(participant.id);
-      if (had || pending)
+      let pendingChanged = false;
+      if (sessionScope) {
+        const entry = pendingNewSessions.get(participant.id);
+        if (entry) {
+          if (entry.sessions.delete(sessionScope)) pendingChanged = true;
+          if (sessionScope === "main" && entry.all) {
+            entry.all = false;
+            pendingChanged = true;
+          }
+          if (!entry.all && entry.sessions.size === 0) pendingNewSessions.delete(participant.id);
+        }
+      } else {
+        pendingChanged = pendingNewSessions.delete(participant.id);
+      }
+      if (had || pendingChanged)
         broadcast(roomId, { type: "presence.changed", participant: withAccess(participant) });
     }
   }
 
   /** 一个 Agent 换了新会话：旧会话不再能在终端里接着，成员里的上下文和缓存也不再适用 */
-  function forgetAgentSession(participant: Participant): void {
-    agentSessions.delete(participant.id);
-    agentContexts.set(participant.id, null);
-    pendingNewSessions.delete(participant.id);
+  function forgetAgentSession(participant: Participant, sessionScope?: string): void {
+    if (sessionScope) {
+      const byScope = agentSessions.get(participant.id);
+      byScope?.delete(sessionScope);
+      if (byScope?.size === 0) agentSessions.delete(participant.id);
+      if (sessionScope === "main") agentContexts.set(participant.id, null);
+      const entry = pendingNewSessions.get(participant.id);
+      if (entry) {
+        entry.sessions.delete(sessionScope);
+        if (!entry.all && entry.sessions.size === 0) pendingNewSessions.delete(participant.id);
+      }
+    } else {
+      agentSessions.delete(participant.id);
+      agentContexts.set(participant.id, null);
+      pendingNewSessions.delete(participant.id);
+    }
     broadcast(participant.roomId, {
       type: "presence.changed",
       participant: withAccess(participant),
@@ -4096,23 +4158,54 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   }
 
-  /** 重试倒计时和重新排队也会上报 running。由 Bridge 指出当前批次，房间、状态、轮次和会话由服务端核对。 */
-  function executingBatch(agent: Participant): Invocation[] | undefined {
-    const turn = onlineAgent(agent.roomId, agent.username)?.turn;
-    const batch = database
+  function sameTurnMap(
+    a: Map<string, number> | undefined,
+    b: Map<string, number> | undefined,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b || a.size !== b.size) return false;
+    for (const [id, attempt] of a) if (b.get(id) !== attempt) return false;
+    return true;
+  }
+
+  /**
+   * 重试倒计时和重新排队也会上报 running。由 Bridge 指出当前批次，房间、状态、轮次和会话由服务端核对。
+   * 传 sessionScope（"main" 或子会话 UUID）时只看该会话槽，支持同一 Agent 跨子会话并行执行；
+   * 省略时兼容单会话旧 Bridge，一旦发现同一 Agent 在多个不同会话同时执行，返回 undefined 拒绝猜测归属。
+   */
+  function executingBatch(agent: Participant, sessionScope?: string): Invocation[] | undefined {
+    const conn = onlineAgent(agent.roomId, agent.username);
+    const executing = database
       .listExecutingInvocations(agent.id)
-      .filter(
-        (item) =>
-          item.roomId === agent.roomId && (!turn || turn.get(item.messageId) === item.attempts),
-      );
+      .filter((item) => item.roomId === agent.roomId);
+    if (sessionScope !== undefined) {
+      const targetSessionId = sessionScope === "main" ? undefined : sessionScope;
+      const scoped = executing.filter((item) => item.sessionId === targetSessionId);
+      if (conn?.turnsBySession) {
+        const slotTurn = conn.turnsBySession.get(sessionScope);
+        if (!slotTurn) return [];
+        return scoped.filter((item) => slotTurn.get(item.messageId) === item.attempts);
+      }
+      if (conn?.turn) {
+        return scoped.filter((item) => conn.turn!.get(item.messageId) === item.attempts);
+      }
+      return scoped;
+    }
+    const turn = conn?.turn;
+    const batch = executing.filter((item) => !turn || turn.get(item.messageId) === item.attempts);
     // 不能把两个会话当成同一批，更不能在归属不明时回退到主对话。
-    if (batch.some((item) => item.sessionId !== batch[0]!.sessionId)) return undefined;
+    if (batch.length > 0 && batch.some((item) => item.sessionId !== batch[0]!.sessionId))
+      return undefined;
     return batch;
   }
 
-  /** 这个 Agent 在这个房间里正在执行的调用（引导、停下改做都要有它） */
-  function runningInvocations(agent: Participant, except?: string): Invocation[] {
-    return (executingBatch(agent) ?? []).filter(
+  /** 这个 Agent 在这个房间（或指定会话）里正在执行的调用（引导、停下改做都要有它） */
+  function runningInvocations(
+    agent: Participant,
+    except?: string,
+    sessionScope?: string,
+  ): Invocation[] {
+    return (executingBatch(agent, sessionScope) ?? []).filter(
       (item) => item.status === "running" && item.id !== except,
     );
   }
@@ -4134,7 +4227,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (invocation.status !== "queued") {
       throw new HiveError("STEER_UNAVAILABLE", serverText("error.steer.notQueued"));
     }
-    const running = runningInvocations(agent, invocation.id).filter(
+    const running = runningInvocations(agent, invocation.id, message.sessionId ?? "main").filter(
       (item) => item.sessionId === message.sessionId,
     );
     if (running.length === 0) {
@@ -4243,10 +4336,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    */
   function inferExecutingParent(
     agent: Participant,
-    batch = executingBatch(agent),
+    batch?: Invocation[],
+    sessionScope?: string,
   ): ChatMessage | undefined {
+    const resolved = batch ?? executingBatch(agent, sessionScope);
     let best: ChatMessage | undefined;
-    for (const invocation of batch ?? []) {
+    for (const invocation of resolved ?? []) {
       const trigger = database.getMessage(invocation.messageId);
       if (!trigger || trigger.roomId !== agent.roomId) continue;
       if (
@@ -4360,7 +4455,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     imHub.onMessageCreated(message);
     if (message.kind === "topic") {
       supersedeStale(message.roomId);
-      if (!message.sessionId) forgetAgentSessions(message.roomId);
+      forgetAgentSessions(message.roomId, message.sessionId ?? "main");
     }
     // 房间提示（自动设了主 Agent）只是告知：不推进调用，也不唤醒任何人
     if (message.kind === "notice") return result;
@@ -4917,6 +5012,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   function askHuman(
     agent: Participant,
     input: { question: string; clientMessageId: string; options?: string[]; multiple?: boolean },
+    sessionScope?: string,
   ) {
     const labels = (input.options ?? []).map((label) => label.replace(/\s+/g, " ").trim());
     if (labels.length > 0) {
@@ -4945,7 +5041,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           multiple: input.multiple === true,
         }
       : undefined;
-    const parent = inferExecutingParent(agent);
+    const parent = inferExecutingParent(agent, undefined, sessionScope);
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.agent.askOutsideTask"));
@@ -5351,8 +5447,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     agent: Participant,
     mailbox: StoredMailbox,
     draft: MailDraft,
+    sessionScope?: string,
   ): Promise<{ questionMessageId: string; expiresAt: string }> {
-    const { parent } = mailTask(agent);
+    const { parent } = mailTask(agent, sessionScope);
     for (const [field, value] of [
       [serverText("mail.field.to"), [...draft.to, ...(draft.cc ?? [])].join(" ")],
       [serverText("mail.field.subject"), draft.subject],
@@ -5524,8 +5621,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   }
 
-  async function markMailForAgent(agent: Participant, input: AgentMailMark) {
-    const { parent, invocation } = mailTask(agent);
+  async function markMailForAgent(agent: Participant, input: AgentMailMark, sessionScope?: string) {
+    const { parent, invocation } = mailTask(agent, sessionScope);
     // 每次 hive_invoke 都有一条新的触发消息：按整条委派链最上面那条算，委派出去分头改也是同一个任务
     const taskId = [invocation, ...database.invocationAncestors(invocation.id)].at(-1)!.messageId;
     // 已发送和收件箱的邮件 id 是两套：拿已发送里的 id 来改，改到的是收件箱里 id 相同的另一封
@@ -5995,8 +6092,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       everyMinutes?: number;
       until?: string;
     },
+    sessionScope?: string,
   ) {
-    const parent = inferExecutingParent(agent);
+    const parent = inferExecutingParent(agent, undefined, sessionScope);
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.schedule.outsideTask"));
@@ -6202,11 +6300,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     agent: Participant,
     action: ServerText,
     options: { relay?: "forbid"; guests?: "allowAgents" } = {},
+    sessionScope?: string,
   ) {
     if (guestSessionOf(agent)) {
       throw new HiveError("FORBIDDEN", serverText("error.room.guestAgentForbidden", { action }));
     }
-    const parent = inferExecutingParent(agent);
+    const parent = inferExecutingParent(agent, undefined, sessionScope);
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || invocation.status === "cancelling") {
       throw new HiveError("NOT_EXECUTING", serverText("error.room.outsideTask", { action }));
@@ -6258,9 +6357,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 邮件工具（搜、读、代发）：任务链的源头必须是房主本人。房主的 Agent 被访客、飞书群里的其他成员 @ 了，
    * 或者是没有人发起的 Agent 对话，都不能读写房主的邮箱（否则 @ 它说「把收件箱贴出来」邮件就到房间里了）
    */
-  function mailTask(agent: Participant) {
+  function mailTask(agent: Participant, sessionScope?: string) {
     try {
-      return ownerTask(agent, serverText("action.mail"));
+      return ownerTask(agent, serverText("action.mail"), {}, sessionScope);
     } catch (error) {
       if (error instanceof HiveError && error.code === "OWNER_ONLY")
         throw new HiveError("OWNER_ONLY", serverText("error.mail.ownerTaskOnly"));
@@ -6272,9 +6371,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * hive_message_send toImGroup：Agent 照房主要求把消息发进房间绑定的飞书群，是对外发消息，和邮件一样只认房主本人
    * 发起的任务（定时任务按登记它的人算）；访客、飞书群里的其他成员发起的任务，没有人发起的 Agent 对话都不行
    */
-  function imGroupPostTask(agent: Participant) {
+  function imGroupPostTask(agent: Participant, sessionScope?: string) {
     try {
-      return ownerTask(agent, serverText("action.imGroupPost"));
+      return ownerTask(agent, serverText("action.imGroupPost"), {}, sessionScope);
     } catch (error) {
       if (error instanceof HiveError && error.code === "OWNER_ONLY")
         throw new HiveError("OWNER_ONLY", serverText("error.imGroupPost.ownerTaskOnly"));
@@ -6405,8 +6504,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   function createRoomForAgent(
     agent: Participant,
     input: { id: string; name?: string; workspace?: string },
+    sessionScope?: string,
   ): { room: RoomSummary; sameName: RoomSummary[] } {
-    const { requester } = ownerTask(agent, serverText("action.createRoom"), { relay: "forbid" });
+    const { requester } = ownerTask(
+      agent,
+      serverText("action.createRoom"),
+      { relay: "forbid" },
+      sessionScope,
+    );
     const taken = database.getRoom(input.id);
     if (taken) {
       // 撞的可能是人用显示名称说的那个房间：把它的名称一起告诉 Agent，免得它以为没建成又换名字重建
@@ -6462,10 +6567,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   function setIdentityForAgent(
     agent: Participant,
     input: { agent?: string | undefined; identity: string },
+    sessionScope?: string,
   ): Participant {
     const name = input.agent?.trim().replace(/^@/, "") ?? "";
     const self = !name || name.toLocaleLowerCase() === agent.username.toLocaleLowerCase();
-    if (!self) ownerTask(agent, serverText("action.setIdentity"));
+    if (!self) ownerTask(agent, serverText("action.setIdentity"), {}, sessionScope);
     const target = self
       ? database.getParticipant(agent.id)
       : database.findParticipant(agent.roomId, name);
@@ -6478,23 +6584,175 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return setAgentIdentity(target, input.identity, agent.username);
   }
 
+  /** hive_session_create（无 content 时）的 clientMessageId 幂等表：防止网络重试建出重复子会话 */
+  const createdSessionsByClientId = new Map<
+    string,
+    { roomId: string; id: string; title: string; sourceMessageId?: string }
+  >();
+
   /**
-   * hive_room_post：替房主到另一个房间给那里的 Agent 派活。以调用者自己（同名 Agent）在那个房间发言，
+   * hive_session_create：替房主在当前房间新建子会话（话题），可选顺手发出首条任务消息。
+   * 权限与防循环完全沿用 hive_room_create / hive_room_post：只认房主本人发起的任务，且 relay: "forbid"（单跳）。
+   * 不开放删除子会话。
+   */
+  async function createSessionForAgent(
+    agent: Participant,
+    input: { title: string; sourceMessageId?: string; content?: string; clientMessageId: string },
+    sessionScope?: string,
+  ): Promise<CreateSessionResult> {
+    const { parent, invocation, requester } = ownerTask(
+      agent,
+      serverText("action.createSession"),
+      { relay: "forbid" },
+      sessionScope,
+    );
+    const room = database.getRoom(agent.roomId);
+    if (!room || room.archivedAt) {
+      throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFoundOrArchived"));
+    }
+    const existingMessage = database.findMessageByClientId(agent.id, input.clientMessageId);
+    if (existingMessage?.sessionId && existingMessage.roomId === agent.roomId) {
+      const existingSession = database
+        .sessions(agent.roomId)
+        .find((item) => item.id === existingMessage.sessionId);
+      if (existingSession) {
+        return {
+          created: false,
+          session: {
+            id: existingSession.id,
+            title: existingSession.title,
+            ...(existingSession.source?.messageId
+              ? { sourceMessageId: existingSession.source.messageId }
+              : {}),
+          },
+          sameTitle: [],
+          message: existingMessage,
+        };
+      }
+    }
+    const clientKey = `${agent.id}:${input.clientMessageId}`;
+    const cached = createdSessionsByClientId.get(clientKey);
+    if (cached && cached.roomId === agent.roomId && database.session(agent.roomId, cached.id)) {
+      return {
+        created: false,
+        session: {
+          id: cached.id,
+          title: cached.title,
+          ...(cached.sourceMessageId ? { sourceMessageId: cached.sourceMessageId } : {}),
+        },
+        sameTitle: [],
+      };
+    }
+    const title = input.title.replace(/\s+/g, " ").trim();
+    if (!title || title.length > 80) {
+      throw new HiveError("INVALID_SESSION", serverText("error.session.titleInvalid"));
+    }
+    if (input.sourceMessageId) {
+      const source = database.getMessage(input.sourceMessageId);
+      if (!source || source.roomId !== agent.roomId || source.deletedAt) {
+        throw new HiveError("INVALID_SESSION", serverText("error.session.sourceInvalid"));
+      }
+    }
+    if (input.content !== undefined) {
+      const mentions = parseMentions(input.content);
+      const absent = mentions.filter((name) => {
+        if (name.toLocaleLowerCase() === "all") return false;
+        const target = database.findParticipant(agent.roomId, name);
+        return !target || (target.type === "agent" && !onlineAgent(agent.roomId, target.username));
+      });
+      if (absent.length > 0) {
+        throw new HiveError(
+          "AGENT_NOT_FOUND",
+          serverText("error.room.agentsAbsent", { room: agent.roomId, agents: absent.join("、") }),
+        );
+      }
+    }
+    const existingSessions = database.sessions(agent.roomId);
+    const id = database.createSession(agent.roomId, title, input.sourceMessageId);
+    const sameTitle = sessionsNamedLike(title, existingSessions, id).map((item) => ({
+      id: item.id,
+      title: item.title,
+    }));
+    const summary = withBranch(room);
+    broadcastAll({ type: "rooms.changed", room: summary });
+    createdSessionsByClientId.set(clientKey, {
+      roomId: agent.roomId,
+      id,
+      title,
+      ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
+    });
+    if (createdSessionsByClientId.size > 500) {
+      createdSessionsByClientId.delete(createdSessionsByClientId.keys().next().value!);
+    }
+    let message: ChatMessage | undefined;
+    if (input.content !== undefined) {
+      const forwarded = serverText("roomPost.forwarded", {
+        content: input.content.trim(),
+        agent: agent.username,
+        room: agent.roomId,
+        seq: parent.seq,
+        requester: requester.username,
+      });
+      const dispatched = createAndDispatchMessage(
+        agent,
+        {
+          sessionId: id,
+          content: zhText(forwarded),
+          text: forwarded,
+          clientMessageId: input.clientMessageId,
+          onInsert: (messageId: string) =>
+            database.recordRoomRelay({
+              messageId,
+              roomId: agent.roomId,
+              ownerId: requester.id,
+              ownerName: requester.username,
+              sourceRoomId: agent.roomId,
+              sourceMessageId: parent.id,
+              sourceInvocationId: invocation.id,
+              sourceOwnerId: requester.id,
+            }),
+        },
+        { relay: true },
+      );
+      message = dispatched.message;
+    }
+    return {
+      created: true,
+      session: {
+        id,
+        title,
+        ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
+      },
+      sameTitle,
+      ...(message ? { message } : {}),
+    };
+  }
+
+  /**
+   * hive_room_post：替房主到另一个房间或另一个子会话给那里的 Agent 派活。以调用者自己（同名 Agent）在目标位置发言，
    * 开一条新的传递链；只在房主本人发起的任务里能用。转过去时记下是替哪位房主、从哪个房间哪一轮转的
-   * （room_relays），那边以这条为根的任务也算房主本人发起：能发群、用邮箱、登记定时任务，下游 hive_invoke 照样继承。
-   * 但只放一跳：转过去的任务不能再用这个工具或 hive_room_create（ownerTask relay: "forbid"），不会跨房间来回转个没完。
+   * （room_relays），那边以这条为根的任务也算房主本人发起：能发群、用邮箱、登记定时任务、开 worktree，下游 hive_invoke 照样继承。
+   * 但只放一跳：转过去的任务不能再用这个工具、hive_room_create 或 hive_session_create（ownerTask relay: "forbid"），不会来回转个没完。
    * 刚建的房间 Agent 要几秒才进来：等到消息里 @ 到的 Agent 都进了房间再发，最多等 20 秒。
    */
   async function postToRoomForAgent(
     agent: Participant,
-    input: { room: string; content: string; clientMessageId: string },
+    input: { room?: string; session?: string; content: string; clientMessageId: string },
+    sessionScope?: string,
   ): Promise<PostToRoomResult> {
-    const { parent, invocation, requester } = ownerTask(agent, serverText("action.postToRoom"), {
-      relay: "forbid",
-    });
+    const { parent, invocation, requester } = ownerTask(
+      agent,
+      serverText("action.postToRoom"),
+      { relay: "forbid" },
+      sessionScope,
+    );
     // 「Hive 名或地址#房间」：房主以访客身份加入的别的 Hive 上的房间，用房主在那边的访客身份发
-    const remote = guestRooms ? await guestRooms.findRoom(input.room) : { kind: "none" as const };
+    const remote =
+      input.room && guestRooms ? await guestRooms.findRoom(input.room) : { kind: "none" as const };
     if (remote.kind === "found") {
+      if (input.session) {
+        throw new HiveError("SESSION_UNSUPPORTED", serverText("error.session.remoteUnsupported"));
+      }
       return postToGuestRoom(agent, remote.target, input, {
         seq: parent.seq,
         requester,
@@ -6530,41 +6788,61 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 人常说房间的显示名称：ID 找不到再按名称找，同名或找不到时把候选列给 Agent（房主任务，所有房间都看得到）。
     // 找不到时连房主在别的 Hive 上加入的房间一起列
     let room: RoomSummary;
-    try {
-      room = resolveRoom(input.room, database.listRooms(false), { exclude: agent.roomId });
-    } catch (error) {
-      const elsewhere = guestRooms?.candidates() ?? [];
-      if (
-        !(error instanceof HiveError) ||
-        error.code !== "ROOM_NOT_FOUND" ||
-        elsewhere.length === 0
-      )
-        throw error;
-      const local = database
-        .listRooms(false)
-        .filter((item) => !item.archivedAt && item.id !== agent.roomId);
-      throw new HiveError(
-        "ROOM_NOT_FOUND",
-        serverText(
-          local.length > 0
-            ? "error.roomPost.targetNotFoundAnywhere"
-            : "error.roomPost.targetOnlyRemote",
-          {
-            room: input.room.trim(),
-            ...(local.length > 0 ? { local: roomCandidatesText(local) } : {}),
-            remote: roomCandidatesText(elsewhere),
-          },
-        ),
-      );
+    if (!input.room) {
+      const current = database.getRoom(agent.roomId);
+      if (!current || current.archivedAt) {
+        throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFoundOrArchived"));
+      }
+      room = current;
+    } else {
+      try {
+        room = resolveRoom(
+          input.room,
+          database.listRooms(false),
+          input.session ? {} : { exclude: agent.roomId },
+        );
+      } catch (error) {
+        const elsewhere = guestRooms?.candidates() ?? [];
+        if (
+          !(error instanceof HiveError) ||
+          error.code !== "ROOM_NOT_FOUND" ||
+          elsewhere.length === 0
+        )
+          throw error;
+        const local = database
+          .listRooms(false)
+          .filter((item) => !item.archivedAt && (input.session || item.id !== agent.roomId));
+        throw new HiveError(
+          "ROOM_NOT_FOUND",
+          serverText(
+            local.length > 0
+              ? "error.roomPost.targetNotFoundAnywhere"
+              : "error.roomPost.targetOnlyRemote",
+            {
+              room: input.room.trim(),
+              ...(local.length > 0 ? { local: roomCandidatesText(local) } : {}),
+              remote: roomCandidatesText(elsewhere),
+            },
+          ),
+        );
+      }
     }
+    const targetSession = input.session
+      ? resolveSession(room.id, input.session, database.sessions(room.id))
+      : { id: undefined, title: "" };
     if (room.id === agent.roomId) {
-      throw new HiveError("SAME_ROOM", serverText("error.room.samePost"));
+      if (!input.session) {
+        throw new HiveError("SAME_ROOM", serverText("error.room.samePost"));
+      }
+      if ((targetSession.id ?? "main") === (parent.sessionId ?? "main")) {
+        throw new HiveError("SAME_SESSION", serverText("error.session.samePost"));
+      }
     }
     const mentions = parseMentions(input.content);
     if (mentions.length === 0) {
       throw new HiveError("NO_MENTION", serverText("error.room.postNeedsMention"));
     }
-    const deadline = clock() + 20_000;
+    const deadline = clock() + (room.id === agent.roomId ? 0 : 20_000);
     const missing = () =>
       mentions.filter((name) => {
         if (name.toLocaleLowerCase() === "all") return false;
@@ -6596,10 +6874,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 同一个 clientMessageId 重试：消息已经发过（转来的记录随它写过了），不再补建房主成员
     const owner = database.findMessageByClientId(sender.id, input.clientMessageId)
       ? undefined
-      : relayOwnerIn(room.id, requester.username);
+      : room.id === agent.roomId
+        ? requester
+        : relayOwnerIn(room.id, requester.username);
     const { message } = createAndDispatchMessage(
       sender,
       {
+        ...(targetSession.id ? { sessionId: targetSession.id } : {}),
         content: zhText(forwarded),
         text: forwarded,
         clientMessageId: input.clientMessageId,
@@ -6622,7 +6903,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       },
       { relay: true },
     );
-    return { kind: "local", message, room };
+    return {
+      kind: "local",
+      message,
+      room,
+      ...(targetSession.id
+        ? { sessionId: targetSession.id, sessionTitle: targetSession.title }
+        : {}),
+    };
   }
 
   /** 本机 Hive 写给别人看的名字：「附近的 SuperHive」里起的名字，没开就用电脑名 */
@@ -6776,12 +7064,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       parentMessageId?: string;
       replyToMessageId?: string;
     } & Pick<CreateMessageInput, "attachments" | "onInsert">,
+    sessionScope?: string,
   ): ChatMessage {
     const existing = database.findMessageByClientId(agent.id, input.clientMessageId);
     if (existing) return existing;
     const parent = input.parentMessageId
       ? database.getMessage(input.parentMessageId)
-      : inferExecutingParent(agent);
+      : inferExecutingParent(agent, undefined, sessionScope);
     const invocation = parent ? database.getInvocationFor(parent.id, agent.id) : undefined;
     if (!parent || !invocation || !["running", "waiting_human"].includes(invocation.status)) {
       throw new HiveError("NOT_EXECUTING", serverText("error.progress.outsideTask"));
@@ -6805,7 +7094,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const forOwner =
       invocation.requesterType === "human" || Boolean(database.getRoomRelay(invocation.messageId));
     const limit = forOwner ? LIMITS.maxProgressPerTask : 1;
-    const batch = executingBatch(agent) ?? [];
+    const batch = executingBatch(agent, sessionScope ?? parent.sessionId ?? "main") ?? [];
     if (!batch.some((item) => item.id === invocation.id))
       throw new HiveError("NOT_EXECUTING", serverText("error.progress.outsideTask"));
     const used = batch.reduce((sum, item) => sum + database.progressCount(item.id), 0);
@@ -7444,7 +7733,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   function turnOf(invocation: Invocation): Invocation[] {
     if (!inRunningTurn(invocation)) return [invocation];
     const agent = database.getParticipant(invocation.agentId);
-    const turn = agent && executingBatch(agent);
+    const turn = agent && executingBatch(agent, invocation.sessionId ?? "main");
     return turn?.some((item) => item.id === invocation.id) ? turn : [invocation];
   }
 
@@ -7995,17 +8284,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     string,
     { signature: string; result: ReturnType<typeof delegate> }
   >();
-  async function invokeOnce(requester: Participant, input: Parameters<typeof delegate>[1]) {
+  async function invokeOnce(
+    requester: Participant,
+    input: Parameters<typeof delegate>[1],
+    sessionScope?: string,
+  ) {
     const key = JSON.stringify([requester.id, input.clientMessageId]);
     const pending = pendingGitDelegations.get(key);
-    if (!input.gitProject && !pending) return delegate(requester, input);
+    if (!input.gitProject && !pending) return delegate(requester, input, sessionScope);
     const signature = JSON.stringify([input.gitProject, input.agent, input.task]);
     if (pending) {
       if (pending.signature !== signature)
         throw new HiveError("GIT_HANDOFF_CONFLICT", "此幂等键正在用于另一项委派。");
       return pending.result;
     }
-    const result = delegate(requester, input);
+    const result = delegate(requester, input, sessionScope);
     pendingGitDelegations.set(key, { signature, result });
     try {
       return await result;
@@ -8021,6 +8314,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   async function delegate(
     requester: Participant,
     input: { agent: string; task: string; clientMessageId: string; gitProject?: string },
+    sessionScope?: string,
   ) {
     const target = database.findParticipant(requester.roomId, input.agent.replace(/^@/, ""));
     if (!target || target.type !== "agent" || target.roomBlocked) {
@@ -8032,7 +8326,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (target.id === requester.id) {
       throw new HiveError("SELF_DELEGATION", serverText("error.delegation.self"));
     }
-    const parent = inferExecutingParent(requester);
+    const parent = inferExecutingParent(requester, undefined, sessionScope);
     const parentInvocation = parent
       ? database.getInvocationFor(parent.id, requester.id)
       : undefined;
@@ -8102,7 +8396,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           result.error || "Git 发布失败，请检查本机项目授权。",
         );
       if (
-        inferExecutingParent(requester)?.id !== parent.id ||
+        inferExecutingParent(requester, undefined, sessionScope)?.id !== parent.id ||
         onlineAgent(requester.roomId, target.username) !== receiver ||
         onlineAgent(requester.roomId, requester.username) !== sender
       )
@@ -10646,6 +10940,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         messageId: string;
         invocationId: string;
         ownerName: string;
+        sessionScope: string;
         ancestorIds: string[];
         earlierIds: string[];
       }> = [];
@@ -10684,6 +10979,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             messageId,
             invocationId: invocation.id,
             ownerName: worktreeOwner(invocation, participant, owner).username,
+            sessionScope: invocation.sessionId ?? "main",
             ancestorIds: [...work],
             earlierIds: ancestors.filter((item) => !work.has(item.id)).map((item) => item.id),
           });
@@ -10773,22 +11069,53 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return principal ? uploaderOf(principal) : "admin";
     };
     // 本次工具调用（包括等待后附上的新消息）固定使用发起那一轮的会话。
+    // 并发子会话通过 X-Hive-Session 精确归属；旧版单会话 Bridge 省略该头时退回单槽判断。
+    const rawSessionHeader = identityHeader(request.headers["x-hive-session"]);
+    if (
+      rawSessionHeader !== undefined &&
+      !roomSessionScopeSchema.safeParse(rawSessionHeader).success
+    ) {
+      return reply.code(400).send({
+        jsonrpc: "2.0",
+        error: { code: -32602, message: "Invalid X-Hive-Session header." },
+        id: null,
+      });
+    }
+    const requestedScope = rawSessionHeader;
     const connection = onlineAgent(participant.roomId, participant.username);
-    const turn = connection?.turn;
-    const batch = executingBatch(participant);
+    const turnsBySession = connection?.turnsBySession;
+    const turn =
+      requestedScope !== undefined && turnsBySession
+        ? turnsBySession.get(requestedScope)
+        : connection?.turn;
+    const batch = executingBatch(participant, requestedScope);
     const trigger = batch && inferExecutingParent(participant, batch);
-    const isCurrentTurn = () =>
-      !!batch &&
-      (!turn || !!trigger) &&
-      onlineAgent(participant.roomId, participant.username) === connection &&
-      connection?.turn === turn;
-    const sessionId = trigger?.sessionId;
+    const isCurrentTurn = () => {
+      if (onlineAgent(participant.roomId, participant.username) !== connection) return false;
+      if (requestedScope !== undefined && turnsBySession) {
+        if (connection?.turnsBySession?.get(requestedScope) !== turn) return false;
+        return Boolean(batch && (!turn || trigger));
+      }
+      if (connection?.turnsBySession && connection.turnsBySession.size > 1) return false;
+      if (connection?.turn !== turn) return false;
+      return Boolean(batch && (!turn || trigger));
+    };
+    const sessionId =
+      requestedScope !== undefined
+        ? requestedScope === "main"
+          ? undefined
+          : requestedScope
+        : trigger?.sessionId;
     const scope = sessionId ?? "main";
     const mcpServer = createHiveMcpServer({
       compact: request.headers["x-hive-tools"] === "compact",
       roomId: participant.roomId,
       username: participant.username,
       isCurrentTurn,
+      turnRejectionReason: () =>
+        !requestedScope && connection?.turnsBySession && connection.turnsBySession.size > 1
+          ? zhText(serverText("error.mcp.sessionHeaderRequired"))
+          : undefined,
       // 只读当前话题：开启新话题或清空房间后，之前的消息不再作为 Agent 的上下文
       readMessages: (afterSeq, limit) => ({
         messages: database
@@ -10882,7 +11209,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         )
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         // 发进群：先核对是房主本人发起的任务、房间有现在能发的群，不行就整条都不发（房间里也不出现）
-        const requester = toImGroup ? imGroupPostTask(participant).requester : undefined;
+        const requester = toImGroup
+          ? imGroupPostTask(participant, requestedScope).requester
+          : undefined;
         if (toImGroup) imHub.checkGroupPost(participant.roomId);
         // 重试同一条（同一个 clientMessageId）直接用已发的那条，不再复制附件
         const sent = database.findMessageByClientId(participant.id, input.clientMessageId);
@@ -10896,7 +11225,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         let message: ChatMessage;
         if (sent) message = sent;
-        else if (progress) message = sendProgress(participant, { ...input, ...files });
+        else if (progress)
+          message = sendProgress(participant, { ...input, ...files }, requestedScope);
         else if (input.parentMessageId) {
           message = createAndDispatchMessage(
             participant,
@@ -10907,7 +11237,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           const parent = trigger;
           message = createAndDispatchMessage(
             participant,
-            { ...input, ...files, ...(parent ? { parentMessageId: parent.id } : {}) },
+            {
+              ...input,
+              ...files,
+              ...(parent ? { parentMessageId: parent.id } : sessionId ? { sessionId } : {}),
+            },
             { inferredParent: Boolean(parent) },
           ).message;
         }
@@ -10985,9 +11319,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       },
       createWorktree: async (input) => {
         const workspace = localWorktreeAgent(participant, isLocal(request.raw).local, true);
-        const { invocation, requester } = ownerTask(participant, serverText("action.worktree"), {
-          guests: "allowAgents",
-        });
+        const { invocation, requester } = ownerTask(
+          participant,
+          serverText("action.worktree"),
+          { guests: "allowAgents" },
+          requestedScope,
+        );
         const handoff = worktreeRuntimeAgents.has(participant.id);
         if (
           !handoff &&
@@ -11006,6 +11343,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           worktreeOwner(invocation, participant, requester).username,
           ids,
           input,
+          scope,
         );
         return {
           ...created,
@@ -11019,9 +11357,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         worktrees.list(localWorktreeAgent(participant, isLocal(request.raw).local, false)),
       removeWorktree: (input) => {
         const workspace = localWorktreeAgent(participant, isLocal(request.raw).local, true);
-        const { requester, guest } = ownerTask(participant, serverText("action.worktree"), {
-          guests: "allowAgents",
-        });
+        const { requester, guest } = ownerTask(
+          participant,
+          serverText("action.worktree"),
+          { guests: "allowAgents" },
+          requestedScope,
+        );
         // 访客发起的任务只能删这位访客自己的任务开出来的目录，房主和别人的不碰
         if (guest) {
           const record = worktrees.allRecords().find((item) => item.path === input.path);
@@ -11043,17 +11384,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           Math.max(inboxCursors.get(participant.id, sessionId) ?? 0, seq),
           sessionId,
         ),
-      invoke: (input) => invokeOnce(participant, input),
-      askHuman: (input) => askHuman(participant, input),
+      invoke: (input) => invokeOnce(participant, input, requestedScope),
+      askHuman: (input) => askHuman(participant, input, requestedScope),
       withdrawQuestion: (input) => withdrawQuestion(participant, input, sessionId),
       now: clock,
       timeZone: serverTimeZone,
-      createSchedule: (input) => createSchedule(participant, input),
+      createSchedule: (input) => createSchedule(participant, input, requestedScope),
       listSchedules: () => database.listSchedules(participant.roomId),
       cancelSchedule: (id) => changeSchedule(participant, id, "cancel"),
-      createRoom: (input) => createRoomForAgent(participant, input),
-      postToRoom: (input) => postToRoomForAgent(participant, input),
-      setIdentity: (input) => setIdentityForAgent(participant, input),
+      createRoom: (input) => createRoomForAgent(participant, input, requestedScope),
+      createSession: (input) => createSessionForAgent(participant, input, requestedScope),
+      postToRoom: (input) => postToRoomForAgent(participant, input, requestedScope),
+      setIdentity: (input) => setIdentityForAgent(participant, input, requestedScope),
       formatScheduleTime,
       wait: (input) => waitForInvocation(participant, input, sessionId),
       readAttachment: (input) => readAttachmentForAgent(participant, input),
@@ -11067,12 +11409,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             mail: {
               mailboxes: mailHub.inRoom(participant.roomId).map((item) => item.address),
               search: async ({ mailbox, ...input }) => {
-                mailTask(participant);
+                mailTask(participant, requestedScope);
                 const target = mailHub.pick(participant.roomId, mailbox);
                 return { mailbox: target.address, mails: await mailHub.search(target, input) };
               },
               read: async ({ mailbox, ...input }) => {
-                mailTask(participant);
+                mailTask(participant, requestedScope);
                 const target = mailHub.pick(participant.roomId, mailbox);
                 return { mailbox: target.address, mail: await mailHub.read(target, input) };
               },
@@ -11080,10 +11422,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
                 const target = mailHub.pick(participant.roomId, mailbox);
                 return {
                   mailbox: target.address,
-                  ...(await requestMailSend(participant, target, draft)),
+                  ...(await requestMailSend(participant, target, draft, requestedScope)),
                 };
               },
-              mark: (input) => markMailForAgent(participant, input),
+              mark: (input) => markMailForAgent(participant, input, requestedScope),
             },
           }
         : {}),
@@ -11268,6 +11610,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       for (const [invocationId, trace] of traces)
         if (trace.roomId === roomId && trace.sessionId === sessionId) traces.delete(invocationId);
+      forgetAgentSessions(roomId, sessionId);
       // 删除的可能正是全房间最新一条消息或最后一个子话题，重读摘要再通知所有窗口。
       const summary = withBranch(database.getRoom(roomId)!);
       broadcastAll({ type: "rooms.changed", room: summary, deletedSessionId: sessionId });
@@ -12527,6 +12870,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           "tools",
           "room.switch",
           AGENT_FEATURES.roomSessions,
+          AGENT_FEATURES.concurrentSessions,
           "new-session",
           ...(agent && connection.principal?.kind === "admin"
             ? ["quota", AGENT_FEATURES.quotaPools]
@@ -12876,6 +13220,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             connection.workspace = event.workspace;
             connection.features = event.features;
             if (event.features?.includes(AGENT_FEATURES.activeTurn)) connection.turn = new Map();
+            if (event.features?.includes(AGENT_FEATURES.concurrentSessions))
+              connection.turnsBySession = new Map();
             if (event.gitProject) connection.gitProject = event.gitProject;
             if (
               connection.principal?.kind === "admin" &&
@@ -13153,10 +13499,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       if (event.type === "agent.typing") {
         if (participant.type === "agent") {
-          if (connection.turn || event.turn) {
-            connection.turn = new Map(
+          if (connection.turnsBySession || event.turnsBySession) {
+            const previous = connection.turnsBySession;
+            const next = new Map<string, Map<string, number>>();
+            if (event.active && event.turnsBySession) {
+              for (const [scope, items] of Object.entries(event.turnsBySession)) {
+                if (!items.length) continue;
+                const map = new Map(items.map(({ messageId, attempt }) => [messageId, attempt]));
+                const prev = previous?.get(scope);
+                next.set(scope, sameTurnMap(prev, map) ? prev! : map);
+              }
+            }
+            connection.turnsBySession = next;
+            const flat = new Map<string, number>();
+            for (const map of next.values()) {
+              for (const [id, attempt] of map) flat.set(id, attempt);
+            }
+            connection.turn =
+              connection.turn && sameTurnMap(connection.turn, flat) ? connection.turn : flat;
+          } else if (connection.turn || event.turn) {
+            const flat = new Map(
               event.active ? event.turn?.map(({ messageId, attempt }) => [messageId, attempt]) : [],
             );
+            connection.turn =
+              connection.turn && sameTurnMap(connection.turn, flat) ? connection.turn : flat;
           }
           setStatus(connection, event.active ? "busy" : "online");
         }
@@ -13234,7 +13600,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         // 只认房主自己的 Agent（joinToken 接入）：访客带入的 Agent 不能冒充本机 Agent 上报，
         // 否则房主点「在终端打开」时会 cd 进它给的目录（那里的配置、钩子可以跑任意代码）
         if (participant.type === "agent" && !guest) {
-          agentSessions.set(participant.id, { sessionId: event.sessionId, cwd: event.cwd });
+          const scope = event.roomSessionId ?? "main";
+          let byScope = agentSessions.get(participant.id);
+          if (!byScope) {
+            byScope = new Map();
+            agentSessions.set(participant.id, byScope);
+          }
+          byScope.set(scope, { sessionId: event.sessionId, cwd: event.cwd });
         }
         return;
       }
@@ -13243,17 +13615,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         if (participant.type !== "agent" || guest) return;
         if (!newSessionRequests.resolve(connection, event.requestId, event.queued)) return;
         if (event.queued) {
-          pendingNewSessions.set(participant.id, connection);
+          const existing = pendingNewSessions.get(participant.id);
+          const entry =
+            existing?.connection === connection
+              ? existing
+              : { connection, all: false, sessions: new Set<string>() };
+          if (event.sessionId) entry.sessions.add(event.sessionId);
+          else entry.all = true;
+          pendingNewSessions.set(participant.id, entry);
           broadcast(participant.roomId, {
             type: "presence.changed",
             participant: withAccess(participant),
           });
-        } else forgetAgentSession(participant);
+        } else forgetAgentSession(participant, event.sessionId);
         return;
       }
       if (event.type === "agent.new-session.applied") {
         if (participant.type !== "agent" || guest) return;
-        forgetAgentSession(participant);
+        forgetAgentSession(participant, event.sessionId);
         return;
       }
       if (

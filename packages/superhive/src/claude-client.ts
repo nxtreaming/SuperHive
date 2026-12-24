@@ -280,6 +280,7 @@ export class ClaudeCodeResponder implements AgentResponder {
       "hive_schedule_list",
       "hive_schedule_cancel",
       "hive_room_create",
+      "hive_session_create",
       "hive_room_post",
       "hive_incident_report",
       "hive_rule_propose",

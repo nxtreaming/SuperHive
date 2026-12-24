@@ -68,6 +68,8 @@ export type Participant = {
   quota?: QuotaWindow[];
   lastQuota?: QuotaWindow[];
   quotaRefresh?: "ready" | "loading" | "failed";
+  newSessionPending?: boolean;
+  newSessionPendingSessions?: string[];
   joinedAt: string;
   lastSeenAt: string;
   /** 最近活跃：只在发消息、开始干活时更新（旧版 Server 不报） */
@@ -317,10 +319,13 @@ export type AgentReplyEvent = {
   parentAttempt?: number;
 };
 
+export type ActiveTurnRef = { messageId: string; attempt: number };
+
 export type AgentTypingEvent = {
   type: "agent.typing";
   active: boolean;
-  turn?: Array<{ messageId: string; attempt: number }>;
+  turn?: ActiveTurnRef[];
+  turnsBySession?: Record<string, ActiveTurnRef[]>;
 };
 
 export type InvocationReport = {
@@ -442,7 +447,7 @@ export type ServerEvent =
    * 丢掉在这个房间所有的会话，下一轮带完整上下文从新会话开始。先回 agent.new-session.ack，换好再回
    * agent.new-session.applied
    */
-  | { type: "agent.new-session"; requestId: string }
+  | { type: "agent.new-session"; requestId: string; sessionId?: string }
   | { type: "git.publish"; requestId: string; messageId: string; project: string; taskId: string }
   | { type: "agent.quota.refresh"; requestId: string }
   | { type: "agent.quota.accepted"; requestId: string }
@@ -468,6 +473,7 @@ export type ServerEvent =
  */
 export const NEW_SESSION_FEATURE = "new-session";
 export const ROOM_SESSIONS_FEATURE = "room-sessions";
+export const CONCURRENT_SESSIONS_FEATURE = "concurrent-sessions";
 export const ACTIVE_TURN_FEATURE = "active-turn";
 
 /* 与 @superhive/protocol 的 maskMarkdownCode / maskQuotePairs / maskQuotedText / parseMentions 保持一致 */

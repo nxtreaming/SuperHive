@@ -115,6 +115,8 @@ type Repository = { repo: string; commonDir: string; target: string };
 type RuntimeTask = {
   ownerName: string;
   invocationId: string;
+  /** 所属的房间会话（"main" 或子会话 UUID）；按会话分槽记住上次用的任务目录，防止跨子会话串用 worktree */
+  sessionScope?: string;
   /** 同一件活的上游：子任务回执、回复唤醒的那一轮沿用它们的任务目录 */
   ancestorIds?: string[];
   /** 委派链更上面、这个 Agent 之前的别的活：它们的目录被清理了不影响这件新活，只告诉 Agent 一声 */
@@ -657,6 +659,10 @@ export class WorktreeManager {
       room_id TEXT NOT NULL, agent_name TEXT NOT NULL, worktree_id TEXT NOT NULL,
       PRIMARY KEY(room_id, agent_name)
     )`);
+    options.database.connection().exec(`CREATE TABLE IF NOT EXISTS managed_worktree_session_focus (
+      room_id TEXT NOT NULL, agent_name TEXT NOT NULL, session_scope TEXT NOT NULL, worktree_id TEXT NOT NULL,
+      PRIMARY KEY(room_id, agent_name, session_scope)
+    )`);
     options.database.connection().exec(`CREATE TABLE IF NOT EXISTS managed_worktree_bindings (
       invocation_id TEXT PRIMARY KEY, worktree_id TEXT NOT NULL
     )`);
@@ -1168,12 +1174,14 @@ export class WorktreeManager {
         "managed_worktree_dependencies",
         "managed_worktree_bindings",
         "managed_worktree_focus",
+        "managed_worktree_session_focus",
       ])
         db.prepare(`DELETE FROM ${table} WHERE worktree_id = ?`).run(record.id);
       db.prepare("DELETE FROM managed_worktrees WHERE id = ?").run(record.id);
       released += 1;
     }
     db.prepare("DELETE FROM managed_worktree_focus WHERE room_id = ?").run(roomId);
+    db.prepare("DELETE FROM managed_worktree_session_focus WHERE room_id = ?").run(roomId);
     db.prepare("DELETE FROM managed_worktree_preferences WHERE room_id = ?").run(roomId);
     db.prepare(
       "DELETE FROM managed_worktree_bindings WHERE invocation_id IN (SELECT id FROM invocations WHERE room_id = ?)",
@@ -1202,7 +1210,18 @@ export class WorktreeManager {
       .run(JSON.stringify(record), record.id);
   }
 
-  private focus(record: ManagedWorktree): void {
+  private focus(record: ManagedWorktree, sessionScope?: string): void {
+    const scope = sessionScope && sessionScope !== "main" ? sessionScope : undefined;
+    if (scope) {
+      this.options.database
+        .connection()
+        .prepare(
+          `INSERT INTO managed_worktree_session_focus (room_id, agent_name, session_scope, worktree_id) VALUES (?, ?, ?, ?)
+           ON CONFLICT(room_id, agent_name, session_scope) DO UPDATE SET worktree_id = excluded.worktree_id`,
+        )
+        .run(record.roomId, record.agentName, scope, record.id);
+      return;
+    }
     this.options.database
       .connection()
       .prepare(
@@ -1216,13 +1235,28 @@ export class WorktreeManager {
    * 不再把这个 Agent 的新任务默认放进这个目录。写一条审计日志（谁、哪个目录、为什么），
    * 返回给 Bridge 的说明会写进这次开工的提示和任务卡片。
    */
-  private dropFocus(actor: Participant, record: ManagedWorktree, reason: string): FocusDropped {
-    this.options.database
-      .connection()
-      .prepare(
-        "DELETE FROM managed_worktree_focus WHERE room_id = ? AND agent_name = ? AND worktree_id = ?",
-      )
-      .run(actor.roomId, actor.username, record.id);
+  private dropFocus(
+    actor: Participant,
+    record: ManagedWorktree,
+    reason: string,
+    sessionScope?: string,
+  ): FocusDropped {
+    const scope = sessionScope && sessionScope !== "main" ? sessionScope : undefined;
+    if (scope) {
+      this.options.database
+        .connection()
+        .prepare(
+          "DELETE FROM managed_worktree_session_focus WHERE room_id = ? AND agent_name = ? AND session_scope = ? AND worktree_id = ?",
+        )
+        .run(actor.roomId, actor.username, scope, record.id);
+    } else {
+      this.options.database
+        .connection()
+        .prepare(
+          "DELETE FROM managed_worktree_focus WHERE room_id = ? AND agent_name = ? AND worktree_id = ?",
+        )
+        .run(actor.roomId, actor.username, record.id);
+    }
     this.options.audit?.(
       zhText(
         serverText("worktree.focusDropped", {
@@ -1321,6 +1355,10 @@ export class WorktreeManager {
         .run(record.id);
       this.options.database
         .connection()
+        .prepare("DELETE FROM managed_worktree_session_focus WHERE worktree_id = ?")
+        .run(record.id);
+      this.options.database
+        .connection()
         .prepare("DELETE FROM managed_worktree_bindings WHERE worktree_id = ?")
         .run(record.id);
       this.options.database
@@ -1390,15 +1428,24 @@ export class WorktreeManager {
     const binding = this.options.database
       .connection()
       .prepare("SELECT worktree_id FROM managed_worktree_bindings WHERE invocation_id = ?");
-    const focus = this.options.database
+    const mainFocus = this.options.database
       .connection()
       .prepare(
         "SELECT worktree_id FROM managed_worktree_focus WHERE room_id = ? AND agent_name = ?",
-      )
-      .get(actor.roomId, actor.username) as { worktree_id: string } | undefined;
+      );
+    const sessionFocus = this.options.database
+      .connection()
+      .prepare(
+        "SELECT worktree_id FROM managed_worktree_session_focus WHERE room_id = ? AND agent_name = ? AND session_scope = ?",
+      );
+    const focusFor = (scope?: string) =>
+      scope && scope !== "main"
+        ? (sessionFocus.get(actor.roomId, actor.username, scope) as
+            { worktree_id: string } | undefined)
+        : (mainFocus.get(actor.roomId, actor.username) as { worktree_id: string } | undefined);
     const selections = tasks.map((task) => {
       const bound = binding.get(task.invocationId) as { worktree_id: string } | undefined;
-      return { ...task, bound, selected: bound ?? focus };
+      return { ...task, bound, selected: bound ?? focusFor(task.sessionScope) };
     });
     const result = new Map<string, ManagedWorktree | RemovedWorktree | FocusDropped | undefined>(
       tasks.map((task) => [task.invocationId, undefined]),
@@ -1474,7 +1521,12 @@ export class WorktreeManager {
           if (earlier)
             result.set(
               task.invocationId,
-              this.dropFocus(actor, earlier, zhText(serverText("worktree.focusCleaned"))),
+              this.dropFocus(
+                actor,
+                earlier,
+                zhText(serverText("worktree.focusCleaned")),
+                task.sessionScope,
+              ),
             );
           continue;
         }
@@ -1562,8 +1614,10 @@ export class WorktreeManager {
         }
       }
       for (const [record, reason] of stale) {
-        for (const id of occupants.get(record)!)
-          result.set(id, this.dropFocus(actor, record, reason));
+        for (const id of occupants.get(record)!) {
+          const scope = selections.find((task) => task.invocationId === id)?.sessionScope;
+          result.set(id, this.dropFocus(actor, record, reason, scope));
+        }
         occupants.delete(record);
       }
       for (const [record, ids] of occupants) {
@@ -1645,6 +1699,7 @@ export class WorktreeManager {
     ownerName: string,
     invocationIds: string[],
     input: CreateWorktreeRequest,
+    sessionScope?: string,
   ): Promise<{
     worktree: ManagedWorktree;
     reused: boolean;
@@ -1653,7 +1708,14 @@ export class WorktreeManager {
     this.assertWritable();
     input = createWorktreeRequestSchema.parse(input);
     const repository = await worktreeRepository(workspace);
-    const created = await this.createIn(repository, actor, ownerName, invocationIds, input);
+    const created = await this.createIn(
+      repository,
+      actor,
+      ownerName,
+      invocationIds,
+      input,
+      sessionScope,
+    );
     const dependencies = await this.prepareDependenciesFor(created.worktree);
     return { ...created, ...(dependencies ? { dependencies } : {}) };
   }
@@ -1664,6 +1726,7 @@ export class WorktreeManager {
     ownerName: string,
     invocationIds: string[],
     input: CreateWorktreeRequest,
+    sessionScope?: string,
   ): Promise<{ worktree: ManagedWorktree; reused: boolean }> {
     return this.serial(repository.repo, "create", async () => {
       const existing = this.records(repository.repo).find(
@@ -1710,7 +1773,7 @@ export class WorktreeManager {
             claim: { repo: existing.repo, branch: existing.branch },
           });
           this.save(existing);
-          this.focus(existing);
+          this.focus(existing, sessionScope);
           this.bind(existing, invocationIds);
           if (board.changed) this.options.onBoardChanged?.(actor.roomId);
           return { worktree: existing, reused: true };
@@ -1810,7 +1873,7 @@ export class WorktreeManager {
           ]);
           await this.identity(record);
           record.phase = "ready";
-          this.focus(record);
+          this.focus(record, sessionScope);
           this.bind(record, invocationIds);
           this.save(record);
           return { worktree: record, reused: false };

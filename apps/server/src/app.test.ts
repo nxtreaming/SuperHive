@@ -303,6 +303,7 @@ describe("Hive WebSocket protocol", () => {
       "hive_schedule_cancel",
       "hive_schedule_create",
       "hive_schedule_list",
+      "hive_session_create",
       "hive_todo_add",
       "hive_todo_list",
       "hive_todo_update",

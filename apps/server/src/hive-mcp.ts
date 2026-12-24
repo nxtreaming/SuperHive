@@ -52,7 +52,7 @@ const AFTER_ASK =
   "中途受阻就简述进展和在等什么，调研已完成就正常交付调研结论和依据。然后结束本轮，不要轮询。人回答后服务端会重新唤醒你。后来不用回答了，马上用 hive_question_withdraw 收回并写明原因。";
 
 /** 本来就要等的工具（等子任务、等新房间的 Agent 进来）：耗时不算慢操作 */
-const UNTIMED_TOOLS = new Set(["hive_wait", "hive_room_post"]);
+const UNTIMED_TOOLS = new Set(["hive_wait", "hive_room_post", "hive_session_create"]);
 
 /** 发进飞书群的 hive_message_send 要等发送结果（图片多时先传图），本来就慢；只发房间的照常记耗时 */
 function untimed(name: string, args: unknown): boolean {
@@ -79,9 +79,15 @@ export type InboxDigest = {
   omittedChatter?: number;
 };
 
-/** hive_room_post 发出去了：本机的房间，或别的 Hive 上的房间（用房主在那边的访客身份发的） */
+/** hive_room_post 发出去了：本机的房间（含子会话），或别的 Hive 上的房间（用房主在那边的访客身份发的） */
 export type PostToRoomResult =
-  | { kind: "local"; message: ChatMessage; room: RoomSummary }
+  | {
+      kind: "local";
+      message: ChatMessage;
+      room: RoomSummary;
+      sessionId?: string;
+      sessionTitle?: string;
+    }
   | {
       kind: "remote";
       hive: string;
@@ -93,11 +99,20 @@ export type PostToRoomResult =
       approval: boolean;
     };
 
+export type CreateSessionResult = {
+  created: boolean;
+  session: { id: string; title: string; sourceMessageId?: string };
+  sameTitle: Array<{ id: string; title: string }>;
+  message?: ChatMessage;
+};
+
 export type HiveMcpContext = {
   /** 仅缩小本次请求注册的工具集，仍走各工具原有的权限与预算。 */
   compact?: boolean;
   /** 只在执行工具时核对，初始化和列出工具不依赖 Agent 是否正在执行任务。 */
   isCurrentTurn?: () => boolean;
+  /** isCurrentTurn 返回 false 时的具体原因（如并发执行缺少 X-Hive-Session 头） */
+  turnRejectionReason?: () => string | undefined;
   roomId: string;
   username: string;
   readMessages: (
@@ -211,13 +226,22 @@ export type HiveMcpContext = {
     room: RoomSummary;
     sameName: RoomSummary[];
   };
+  /** 替房主在当前房间新建子会话（仅房主本人发起的任务可用，单跳防循环）；可选顺手发出首条任务消息 */
+  createSession: (input: {
+    title: string;
+    sourceMessageId?: string;
+    content?: string;
+    clientMessageId: string;
+  }) => Promise<CreateSessionResult>;
   /**
-   * 替房主到另一个房间给那里的 Agent 派活（只能在房主本人发起的任务里用）。转过去的任务在那边也算房主本人发起，
-   * 但只放一跳：那边不能再转。room 可填房间 ID 或显示名称：先按 ID 精确匹配，再按名称找；同名或找不到时报错并列出候选。
+   * 替房主到另一个房间或另一个子会话给那里的 Agent 派活（只能在房主本人发起的任务里用）。转过去的任务在那边也算房主本人发起，
+   * 但只放一跳：那边不能再转。room 可填房间 ID 或显示名称（填了 session 时可省略，默认当前房间）；
+   * session 可填目标房间的子会话 ID、标题或 "main"。
    * 「Hive 名或地址#房间」是房主以访客身份加入的别的 Hive 上的房间：用他在那边的访客身份发（remote）
    */
   postToRoom: (input: {
-    room: string;
+    room?: string;
+    session?: string;
     content: string;
     clientMessageId: string;
   }) => Promise<PostToRoomResult>;
@@ -434,7 +458,9 @@ export function createHiveMcpServer(context: HiveMcpContext): McpServer {
     return register(name, config, (...args: unknown[]) => {
       currentTool = name;
       if (context.isCurrentTurn && !context.isCurrentTurn())
-        return baseToolError("无法确认当前执行的任务，请在本轮任务开始后再调用。");
+        return baseToolError(
+          context.turnRejectionReason?.() ?? "无法确认当前执行的任务，请在本轮任务开始后再调用。",
+        );
       if (untimed(name, args[0])) return handler(...args);
       return slowOps.track(`MCP ${name}`, { roomId: context.roomId, kind: "request" }, async () =>
         handler(...args),
@@ -1038,19 +1064,102 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
   );
 
   server.registerTool(
+    "hive_session_create",
+    {
+      title: "Create a sub-session in this room",
+      description:
+        "替房主在当前房间新建一个子会话（话题），可选带入房间内某条消息作为起点（sourceMessageId），也可选顺手在新子会话里发出首条任务消息（content，支持 @ 自己或房间里其他在线 Agent 直接开工，开启独立上下文并行处理）。只能在房主本人发起的任务里使用：访客发起的、Agent 之间的对话，以及由 hive_room_post / hive_session_create 转来的任务里都不能再建（只转一跳，防套娃）。不开放删除子会话。新建后会实时出现在房间侧栏；如果已有同名未归档子会话，会在 sameTitle 中提示。用 clientMessageId 保证重试幂等。",
+      inputSchema: {
+        title: z
+          .string()
+          .trim()
+          .min(1)
+          .max(80)
+          .describe("子会话标题（1–80 字），例如「并行执行改造」或「API 调研」"),
+        sourceMessageId: z
+          .string()
+          .uuid()
+          .optional()
+          .describe("可选：把本房间某条未撤回的消息 ID 带入新子会话作为起点"),
+        content: z
+          .string()
+          .trim()
+          .min(1)
+          .max(20_000)
+          .optional()
+          .describe(
+            "可选：建完顺手在新子会话发出的首条消息；要让 Agent 立即在里面并行干活，写 @Agent名 并给出单看它就能开工的完整说明（可 @ 自己）",
+          ),
+        clientMessageId: z
+          .string()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe("可选幂等键；重试同一次创建时复用，避免建出重复子会话或重复发消息"),
+      },
+    },
+    async ({ title, sourceMessageId, content, clientMessageId }) => {
+      try {
+        const result = await context.createSession({
+          title,
+          ...(sourceMessageId ? { sourceMessageId } : {}),
+          ...(content ? { content } : {}),
+          clientMessageId: clientMessageId ?? randomUUID(),
+        });
+        return toolResult(
+          {
+            created: result.created,
+            room: context.roomId,
+            session: result.session,
+            ...(result.message
+              ? {
+                  sent: true,
+                  seq: result.message.seq,
+                  messageId: result.message.id,
+                }
+              : {}),
+            note: result.message
+              ? `已在 #${context.roomId} 新建子会话「${result.session.title}」（ID: ${result.session.id}）并发出首条消息（#${result.message.seq}）。结果留在该子会话中，不会回执给当前会话；在回复里告诉人去这个子会话查看。`
+              : `已在 #${context.roomId} 新建子会话「${result.session.title}」（ID: ${result.session.id}）。要往里面派活，可用 hive_room_post 填 session="${result.session.id}"；在回复里告诉人子会话名称。`,
+            ...(result.sameTitle.length > 0
+              ? {
+                  sameTitle: result.sameTitle,
+                  warning: `当前房间已有同名的未归档子会话，按标题派活会有歧义：向这个新子会话派活时请填 ID「${result.session.id}」。`,
+                }
+              : {}),
+          },
+          context.takeInbox(),
+        );
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  );
+
+  server.registerTool(
     "hive_room_post",
     {
-      title: "Hand work to an agent in another room",
+      title: "Hand work to an agent in another room or sub-session",
       description:
-        "替房主到另一个房间（填房间 ID 或显示名称都行）给那里的 Agent 派活：以你自己的名义在那个房间发一条消息，content 里要 @ 接活的 Agent，并写成单看它就能开工的完整说明（那边看不到这个房间的上下文）。只能在房主本人发起的任务里使用。转过去的任务在那个房间也算房主本人发起（能发群、用邮箱、登记定时任务，往下 hive_invoke 委派也算），但只转一跳：那边不能再用 hive_room_post 或 hive_room_create 往别的房间转；你收到的任务本身就是从别的房间转来的，也不能再转。刚新建的房间会等那边的 Agent 进来再发（最多 20 秒）。房主以访客身份加入的别的 Hive 上的房间写成「Hive 名或地址#房间」，例如「小明的 Hive#设计评审」或「10.0.0.2:8787#design」：用房主在那边的访客身份发，那边的规矩照旧（访客 @ Agent 可能要那边房主批准），那边的 Agent 不能再转。那边的结果留在那个房间，不会回执给你；发出后在回复里告诉人去哪个房间看。",
+        "替房主到另一个房间或另一个子会话给那里的 Agent 派活：以你自己的名义在目标位置发一条消息，content 里要 @ 接活的 Agent（可 @ 自己），并写成单看它就能开工的完整说明（那边看不到当前会话的上下文）。只能在房主本人发起的任务里使用。转过去的任务在那边也算房主本人发起（能发群、用邮箱、登记定时任务、开 worktree，往下 hive_invoke 委派也算），但只转一跳：那边不能再用 hive_room_post、hive_room_create 或 hive_session_create 继续转；你收到的任务本身就是转来的，也不能再转。只指定 session 时可省略 room（默认当前房间），但不能发到当前正在执行的同一个会话。刚新建的房间会等那边的 Agent 进来再发（最多 20 秒）。房主以访客身份加入的别的 Hive 上的房间写成「Hive 名或地址#房间」，例如「小明的 Hive#设计评审」或「10.0.0.2:8787#design」（别的 Hive 暂不支持指定 session）。那边的结果留在目标房间/子会话，不会回执给你；发出后在回复里告诉人去哪看。",
       inputSchema: {
         room: z
           .string()
           .trim()
           .min(1)
           .max(200)
+          .optional()
           .describe(
-            "目标房间：可填房间 ID 或显示名称，例如 z-code 或「Z 代码」。先按 ID 精确匹配，再按显示名称找（忽略大小写和开头的 #）；同名或找不到时报错并列出候选房间的 ID 和名称，改用 ID 重试。别的 Hive 上的房间写成「Hive 名或地址#房间 ID 或名称」",
+            "目标房间：可填房间 ID 或显示名称，例如 z-code 或「Z 代码」。指定了 session 且目标是当前房间时可省略。先按 ID 精确匹配，再按显示名称找（忽略大小写和开头的 #）；同名或找不到时报错并列出候选。别的 Hive 上的房间写成「Hive 名或地址#房间 ID 或名称」",
+          ),
+        session: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe(
+            "可选目标子会话：填子会话 ID 或未归档子会话标题，填 main 指目标房间主对话；省略时发到目标房间主对话。同名或找不到时会报错并列出候选子会话 ID 与标题",
           ),
         content: z
           .string()
@@ -1066,10 +1175,14 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
           .describe("可选幂等键；重试同一次发送时复用"),
       },
     },
-    async ({ room, content, clientMessageId }) => {
+    async ({ room, session, content, clientMessageId }) => {
       try {
+        if (!room && !session) {
+          throw new ToolInputError("请至少指定目标房间 room 或目标子会话 session。");
+        }
         const posted = await context.postToRoom({
-          room,
+          ...(room ? { room } : {}),
+          ...(session ? { session } : {}),
           content,
           clientMessageId: clientMessageId ?? randomUUID(),
         });
@@ -1092,12 +1205,13 @@ attachmentIds：带上这个房间里已经发出的附件（图片、文件）�
             context.takeInbox(),
           );
         }
-        const { message, room: target } = posted;
+        const { message, room: target, sessionId, sessionTitle } = posted;
         return toolResult(
           {
             sent: true,
             room: target.id,
             roomName: target.name,
+            ...(sessionId ? { sessionId, sessionTitle } : {}),
             seq: message.seq,
             messageId: message.id,
           },

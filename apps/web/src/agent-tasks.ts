@@ -1,8 +1,12 @@
 import type { Invocation } from "@superhive/protocol";
 import { attentionKind, concernsMe, type AttentionKind } from "./attention";
 
-/** 调用方是谁：等你放行、等你决定只算和自己有关的（房主全算），和侧栏「需要你处理」同一口径 */
-export type AgentTaskViewer = { username: string; isOwner?: boolean };
+/** 调用方是谁：等你放行、等你决定只算和自己有关的（房主全算），和侧栏「需要你处理」同一口径；传入 sessionId 时同优先级优先当前会话 */
+export type AgentTaskViewer = {
+  username: string;
+  isOwner?: boolean;
+  sessionId?: string | undefined;
+};
 
 /** 停下来等人亲自处理的那几类：成员列表里点 Agent 先跳这些 */
 export type AgentTaskAttention = Extract<AttentionKind, "question" | "approval" | "decide">;
@@ -61,8 +65,14 @@ export function agentTasks(
     if (rankOf(invocation, viewer) === undefined) continue;
     byId.set(invocation.id, invocation);
   }
+  const preferSession = Boolean(viewer && "sessionId" in viewer);
   return [...byId.values()].sort(
-    (a, b) => rankOf(a, viewer)! - rankOf(b, viewer)! || a.createdAt.localeCompare(b.createdAt),
+    (a, b) =>
+      rankOf(a, viewer)! - rankOf(b, viewer)! ||
+      (preferSession
+        ? (a.sessionId === viewer?.sessionId ? 0 : 1) - (b.sessionId === viewer?.sessionId ? 0 : 1)
+        : 0) ||
+      a.createdAt.localeCompare(b.createdAt),
   );
 }
 

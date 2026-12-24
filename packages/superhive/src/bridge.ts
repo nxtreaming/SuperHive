@@ -15,12 +15,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isMentioned,
+  CONCURRENT_SESSIONS_FEATURE,
   MCP_TOOL_STATS_FEATURE,
   NEW_SESSION_FEATURE,
   ROOM_SESSIONS_FEATURE,
   ACTIVE_TURN_FEATURE,
   QUOTA_POOLS_FEATURE,
   QUOTA_REFRESH_FEATURE,
+  type ActiveTurnRef,
   type AgentUsage,
   type ChatMessage,
   type Invocation,
@@ -62,7 +64,9 @@ import {
   StateStore,
   type AgentState,
   type ExecutionStep,
+  type InflightState,
   type ParkedSession,
+  type SessionSlotState,
   type ToolHistory,
 } from "./state-store.js";
 import {
@@ -216,6 +220,10 @@ export type BridgeTuning = {
   crashResumeLimit?: number;
   /** 重启时旧运行时子进程还活着，最多等它们自己退出多久（管道断了它们通常很快退出） */
   runtimeExitGraceMs?: number;
+  /** 同一房间内跨子会话并行执行的上限（默认 3，OpenClaw 强制 1） */
+  maxConcurrentSessions?: number;
+  /** 非主对话的空闲子会话槽超时回收 Responder 的时间（毫秒，默认 10 分钟；0 表示不自动回收） */
+  idleSlotMs?: number;
 };
 
 /** 连不上 Server 一类的错误：可以等 Server 回来再试，不代表这一轮做错了 */
@@ -270,6 +278,32 @@ type ActiveBatch = {
   };
 };
 
+type SessionSlot = {
+  /** 房间会话归属："main" 或子会话 UUID */
+  scope: string;
+  pending: ChatMessage[];
+  active: ActiveBatch | undefined;
+  draining: Promise<void> | undefined;
+  batchTimer: NodeJS.Timeout | undefined;
+  idleTimer: NodeJS.Timeout | undefined;
+  responder: AgentResponder | undefined;
+  /** 是否持有本槽位独立创建的 Responder（空闲超时或停止时负责 close） */
+  ownsResponder: boolean;
+  cwd: string | undefined;
+  publisher: AttachmentPublisher | undefined;
+  instructions: string;
+  /** 刚接回的会话没看到的消息范围（见 switchSession） */
+  sessionGap: { threadId: string; afterSeq: number; untilSeq: number; lane: string } | undefined;
+  /** 主道刚换了新会话时交给它的交接摘要（见 renewMainSession），只用一次 */
+  pendingHandoff: { threadId: string; text: string } | undefined;
+  /** 刚为子任务开了新会话的那一道（见 takeFreshLaneNote） */
+  freshLane: string | undefined;
+  /** 房主给它换了新会话、确实丢掉过会话：下一轮开头说明一次（见 takeNewSessionNote） */
+  newSessionNote: boolean;
+  /** 上一轮传给运行时的自动压缩阈值：换新阈值不超过它的 0.6 */
+  lastCompactWindow: number | undefined;
+};
+
 /** 推送前的本机确认只对发起它的任务、回合和连接有效。 */
 function cancelGitPublications(active?: ActiveBatch) {
   if (!active?.gitPublications) return;
@@ -320,13 +354,12 @@ export class AgentBridge {
    * 按房间快照、每轮取的成员列表里自己那条换成新的（rd #13880）
    */
   private persona: string;
-  private instructions = "";
   private serverRules = "";
   private readonly defaultCwd: string | undefined;
-  private readonly pending: ChatMessage[] = [];
-  private active: ActiveBatch | undefined;
-  private draining: Promise<void> | undefined;
-  private batchTimer: NodeJS.Timeout | undefined;
+  private readonly slots = new Map<string, SessionSlot>();
+  private readonly mainSlot: SessionSlot;
+  private runningSlots = 0;
+  private readonly slotWaiters: Array<() => void> = [];
   private stopped = false;
   private readonly steering = new Set<string>();
   // 排队或处理期间被发送者撤回的 @：处理前跳过，处理中则不再代发回复
@@ -352,6 +385,8 @@ export class AgentBridge {
   private readonly sessionRetried = new Set<string>();
   /** 上游出错后正在等待自动继续的消息（及其计时器） */
   private readonly waitingResume = new Map<string, NodeJS.Timeout>();
+  /** 等待自动继续的消息所属的房间会话归属，用于空闲槽回收判断 */
+  private readonly waitingScopes = new Map<string, string>();
   /** 等待自动继续期间的心跳（按等待计时器索引）：等待可能比 Server 判超时的窗口还长，期间也要报进度 */
   private readonly waitingHeartbeats = new Map<NodeJS.Timeout, NodeJS.Timeout>();
   /**
@@ -370,17 +405,6 @@ export class AgentBridge {
   private readonly crashResumable = new Map<string, number>();
   /** 只接管上个进程留下的等待任务。普通断线重连时本进程的重试计时器仍有效。 */
   private readonly interruptedWaits = new Map<string, number>();
-  /** 刚接回的会话没看到的消息范围（见 switchSession） */
-  private sessionGap:
-    { threadId: string; afterSeq: number; untilSeq: number; lane: string } | undefined;
-  /** 主道刚换了新会话时交给它的交接摘要（见 renewMainSession），只用一次 */
-  private pendingHandoff: { threadId: string; text: string } | undefined;
-  /** 上一轮传给运行时的自动压缩阈值：换新阈值不超过它的 0.6 */
-  private lastCompactWindow: number | undefined;
-  /** 刚为子任务开了新会话的那一道（见 takeFreshLaneNote） */
-  private freshLane: string | undefined;
-  /** 房主给它换了新会话、确实丢掉过会话：下一轮开头说明一次（见 takeNewSessionNote） */
-  private newSessionNote = false;
   /** 服务端标的每条提及落在哪一道会话（Invocation.laneKey） */
   private readonly laneKeys = new Map<string, string>();
   /** HIVE_TASK_LANES=0 关掉分道：所有消息都在一段会话里，和以前一样 */
@@ -400,7 +424,6 @@ export class AgentBridge {
   private readonly room: RoomClient;
   private readonly tuning: Required<BridgeTuning>;
   private readonly attachments: AttachmentCache | undefined;
-  private publisher: AttachmentPublisher | undefined;
 
   constructor(
     private readonly options: {
@@ -447,6 +470,8 @@ export class AgentBridge {
        */
       remote?: RemoteAgentControl;
       gitProject?: GitProject;
+      /** 按工作目录和房间会话归属创建独立的 Responder，实现跨子会话并行执行（OpenClaw 不传） */
+      createResponder?: (cwd: string, sessionScope: string) => AgentResponder;
       taskWorkspace?: {
         resolve: (
           messageId: string,
@@ -457,7 +482,7 @@ export class AgentBridge {
           onNotice?: TaskWorkspaceNoticeSink,
           options?: TaskWorkspaceLookupOptions,
         ) => Promise<Map<string, TaskWorkspaceSelection>>;
-        responder: (cwd: string) => AgentResponder;
+        responder: (cwd: string, sessionScope?: string) => AgentResponder;
       };
     },
     private readonly store: StateStore,
@@ -471,6 +496,11 @@ export class AgentBridge {
     this.defaultCwd = options.cwd;
     this.persona = options.persona;
     this.roomLeadAgent = options.roomLeadAgent;
+    const defaultMaxConcurrent =
+      options.provider === "openclaw" ? 1 : options.createResponder ? 3 : 1;
+    const requestedMaxConcurrent = options.tuning?.maxConcurrentSessions ?? defaultMaxConcurrent;
+    const maxConcurrentSessions =
+      options.provider === "openclaw" ? 1 : Math.max(1, Math.floor(requestedMaxConcurrent));
     this.tuning = {
       batchWindowMs: 400,
       maxBatchSize: 10,
@@ -489,7 +519,9 @@ export class AgentBridge {
       offlineRetryIntervalMs: 2_000,
       crashResumeLimit: 2,
       runtimeExitGraceMs: 3_000,
+      idleSlotMs: 10 * 60_000,
       ...options.tuning,
+      maxConcurrentSessions,
     };
     this.attachments = options.attachmentCacheDir
       ? new AttachmentCache({
@@ -499,15 +531,25 @@ export class AgentBridge {
           ...(options.attachmentServerPath === false ? { serverPath: false } : {}),
         })
       : undefined;
-    this.publisher = options.cwd
-      ? new AttachmentPublisher({
-          serverUrl: options.serverUrl,
-          roomId: options.roomId,
-          token: options.token,
-          cwd: options.cwd,
-          access: options.access ?? "read-only",
-        })
-      : undefined;
+    this.mainSlot = {
+      scope: MAIN_LANE,
+      pending: [],
+      active: undefined,
+      draining: undefined,
+      batchTimer: undefined,
+      idleTimer: undefined,
+      responder,
+      ownsResponder: true,
+      cwd: options.cwd,
+      publisher: this.makePublisher(options.cwd),
+      instructions: "",
+      sessionGap: undefined,
+      pendingHandoff: undefined,
+      freshLane: undefined,
+      newSessionNote: false,
+      lastCompactWindow: undefined,
+    };
+    this.slots.set(MAIN_LANE, this.mainSlot);
     const canRefreshQuota = ownerCredential(options.token) && !!responder.refreshQuota;
     this.room = createRoom(
       {
@@ -536,6 +578,7 @@ export class AgentBridge {
           NEW_SESSION_FEATURE,
           ...(options.provider === "agy" ? [MCP_TOOL_STATS_FEATURE] : []),
           ROOM_SESSIONS_FEATURE,
+          ...(maxConcurrentSessions > 1 ? [CONCURRENT_SESSIONS_FEATURE] : []),
           ACTIVE_TURN_FEATURE,
           // 旧 Server 会拒绝不同池的同名周期，不向它声明这项查询。
           ...(canRefreshQuota
@@ -545,7 +588,7 @@ export class AgentBridge {
       },
       {
         onGitPublish: async (request) => {
-          const active = this.active;
+          const active = this.activeSlotForMessage(request.messageId)?.active;
           if (
             !options.gitProject ||
             !active?.accepting ||
@@ -659,7 +702,7 @@ export class AgentBridge {
           this.options.onRoomsChanged?.(room);
         },
         ...(this.options.onShutdown ? { onShutdown: this.options.onShutdown } : {}),
-        onNewSession: (requestId) => void this.requestNewSession(requestId),
+        onNewSession: (requestId, sessionId) => void this.requestNewSession(requestId, sessionId),
         // 一次取表可以服务多个回合，也可能与别的回合并发。单独记，不能推断最终发给模型的工具。
         onMcpToolStats: (count, bytes) => {
           if (options.provider !== "agy") return;
@@ -672,15 +715,19 @@ export class AgentBridge {
         ...(canRefreshQuota
           ? {
               onQuotaRefresh: async () => {
-                if (this.stopped || this.active) return;
-                const runtime = this.responder;
+                if (this.stopped || this.anyActiveSlot()) return;
+                const runtime = this.mainSlot.responder;
+                if (!runtime) return;
                 const quota = await runtime.refreshQuota?.();
-                if (!this.stopped && !this.active && runtime === this.responder) return quota;
+                if (!this.stopped && !this.anyActiveSlot() && runtime === this.mainSlot.responder)
+                  return quota;
               },
             }
           : {}),
         onConnectionChange: (connected) => {
-          if (!connected) cancelGitPublications(this.active);
+          if (!connected) {
+            for (const slot of this.slots.values()) cancelGitPublications(slot.active);
+          }
           this.options.onConnectionChange?.(connected);
         },
         ...(this.options.remote
@@ -739,6 +786,42 @@ export class AgentBridge {
         lastProcessedSeq: 0,
         processedMessageIds: [],
       } satisfies AgentState);
+    // 升级迁移：旧版单槽状态下如果最后停在某个子会话，把它挪到 sessions[scope]，避免和主对话混槽
+    if (this.state.lane) {
+      const legacyScope = roomSessionOf(this.state.lane);
+      if (legacyScope !== MAIN_LANE) {
+        const target = this.slotState(legacyScope);
+        if (!target.threadId && this.state.threadId) target.threadId = this.state.threadId;
+        if (!target.lane) target.lane = this.state.lane;
+        if (!target.workspace && this.state.workspace) target.workspace = this.state.workspace;
+        if (target.topicSeq === undefined && this.state.topicSeq !== undefined)
+          target.topicSeq = this.state.topicSeq;
+        if (!target.promptContext && this.state.promptContext)
+          target.promptContext = this.state.promptContext;
+        if (!target.instructionsDigest && this.state.instructionsDigest)
+          target.instructionsDigest = this.state.instructionsDigest;
+        if (target.briefTurns === undefined && this.state.briefTurns !== undefined)
+          target.briefTurns = this.state.briefTurns;
+        if (!target.lastFullPromptAt && this.state.lastFullPromptAt)
+          target.lastFullPromptAt = this.state.lastFullPromptAt;
+        if (!target.compactedSinceFull && this.state.compactedSinceFull)
+          target.compactedSinceFull = this.state.compactedSinceFull;
+        if (!target.lastTurnEndedAt && this.state.lastTurnEndedAt)
+          target.lastTurnEndedAt = this.state.lastTurnEndedAt;
+        if (!target.lastRequestAt && this.state.lastRequestAt)
+          target.lastRequestAt = this.state.lastRequestAt;
+        if (target.lastCacheTtlMs === undefined && this.state.lastCacheTtlMs !== undefined)
+          target.lastCacheTtlMs = this.state.lastCacheTtlMs;
+        if (!target.sessionCost && this.state.sessionCost)
+          target.sessionCost = this.state.sessionCost;
+        if (!target.sessionStats && this.state.sessionStats)
+          target.sessionStats = this.state.sessionStats;
+        delete this.state.lane;
+        delete this.state.topicSeq;
+        this.dropSession(MAIN_LANE);
+        delete this.state.sessionCost;
+      }
+    }
     // 升级前已落盘但还没收到确认的终态，也保留它自己的轮次。不能从新快照倒推旧记录。
     for (const report of Object.values(this.state.undeliveredReports ?? {})) {
       if (
@@ -750,18 +833,22 @@ export class AgentBridge {
     }
     const serverRules = await this.room.fetchInstructions();
     this.serverRules = serverRules;
-    this.rebuildInstructions();
+    this.rebuildAllInstructions();
     // 换了工作目录：旧会话（Codex 线程、Claude 续接）会沿用旧目录，丢掉它从新会话开始；消息游标保留
-    if (
-      !this.options.taskWorkspace &&
-      this.options.cwd &&
-      this.state.workspace !== this.options.cwd
-    ) {
-      if (this.state.threadId && this.state.workspace) {
-        this.log(`[hive] 房间工作目录已改为 ${this.options.cwd}，开始新的会话`);
-        delete this.state.threadId;
+    if (!this.options.taskWorkspace && this.options.cwd) {
+      if (this.state.workspace !== this.options.cwd) {
+        if (this.state.threadId && this.state.workspace) {
+          this.log(`[hive] 房间工作目录已改为 ${this.options.cwd}，开始新的会话`);
+          delete this.state.threadId;
+        }
+        this.state.workspace = this.options.cwd;
       }
-      this.state.workspace = this.options.cwd;
+      for (const slotData of Object.values(this.state.sessions ?? {})) {
+        if (slotData.workspace !== this.options.cwd) {
+          if (slotData.threadId && slotData.workspace) delete slotData.threadId;
+          slotData.workspace = this.options.cwd;
+        }
+      }
     }
     const profile =
       this.options.provider === "claude" ? process.env.HIVE_CLAUDE_PROFILE : undefined;
@@ -770,11 +857,13 @@ export class AgentBridge {
       this.state.googleProfile !== this.options.googleProfile;
     if (changed) {
       // 继续使用消息游标和工具副作用记录，但不能跨账户恢复中断会话。
-      if (this.state.inflight) delete this.state.inflight.threadId;
+      for (const { inflight } of this.allInflights()) delete inflight.threadId;
       for (const history of Object.values(this.state.pendingTools ?? {})) delete history.threadId;
-      this.dropSession();
+      for (const scope of this.allKnownScopes()) {
+        this.dropSession(scope);
+        delete this.slotState(scope).sessionCost;
+      }
       delete this.state.parkedSessions;
-      delete this.state.sessionCost;
       if (profile) this.state.claudeProfile = profile;
       else delete this.state.claudeProfile;
       if (this.options.googleProfile) this.state.googleProfile = this.options.googleProfile;
@@ -784,43 +873,286 @@ export class AgentBridge {
     await this.recoverInterruptedExecution();
     // 换新会话时手上有任务、做完前进程退出了：启动时补上，别把旧会话再报给服务端
     if (this.state.newSessionRequested) this.applyNewSession();
-    this.reportSession();
+    for (const scope of Object.keys(this.state.newSessionRequestedSessions ?? {})) {
+      this.applyNewSession(scope);
+    }
+    this.reportAllSessions();
     this.room.start();
     this.log(
       `[hive] ${this.options.username} 正在连接 ${this.options.serverUrl}/${this.options.roomId}`,
     );
   }
 
-  /** 告诉服务端这个房间当前的 Provider 会话，人可以在终端里接着它 */
-  private reportSession(): void {
-    const cwd = this.state?.workspace ?? this.options.cwd;
-    if (this.state?.threadId && cwd) {
-      this.room.reportSession(this.state.threadId, cwd);
+  private makePublisher(cwd: string | undefined): AttachmentPublisher | undefined {
+    if (!cwd) return undefined;
+    return new AttachmentPublisher({
+      serverUrl: this.options.serverUrl,
+      roomId: this.options.roomId,
+      token: this.options.token,
+      cwd,
+      access: this.options.access ?? "read-only",
+    });
+  }
+
+  private scopeOf(message: Pick<ChatMessage, "sessionId">): string {
+    return message.sessionId ?? MAIN_LANE;
+  }
+
+  private slotState(scope: string): SessionSlotState {
+    if (scope === MAIN_LANE) return this.state;
+    const sessions = (this.state.sessions ??= {});
+    return (sessions[scope] ??= {});
+  }
+
+  private allKnownScopes(): string[] {
+    return [MAIN_LANE, ...Object.keys(this.state.sessions ?? {})];
+  }
+
+  private getInflight(scope: string): InflightState | undefined {
+    return scope === MAIN_LANE ? this.state.inflight : this.state.inflights?.[scope];
+  }
+
+  private setInflight(scope: string, value: InflightState | undefined): void {
+    if (scope === MAIN_LANE) {
+      if (value) this.state.inflight = value;
+      else delete this.state.inflight;
+      return;
     }
+    if (value) {
+      (this.state.inflights ??= {})[scope] = value;
+      return;
+    }
+    if (this.state.inflights) {
+      delete this.state.inflights[scope];
+      if (Object.keys(this.state.inflights).length === 0) delete this.state.inflights;
+    }
+  }
+
+  private allInflights(): Array<{ scope: string; inflight: InflightState }> {
+    const result: Array<{ scope: string; inflight: InflightState }> = [];
+    if (this.state.inflight) {
+      const scope =
+        this.state.inflight.sessionScope ??
+        roomSessionOf(this.state.inflight.laneKey ?? this.state.lane);
+      result.push({ scope, inflight: this.state.inflight });
+    }
+    for (const [scope, inflight] of Object.entries(this.state.inflights ?? {})) {
+      result.push({ scope, inflight });
+    }
+    return result;
+  }
+
+  private slotOf(scope: string): SessionSlot {
+    const existing = this.slots.get(scope);
+    if (existing) return existing;
+    const saved = this.state ? this.slotState(scope) : undefined;
+    const cwd = saved?.workspace ?? this.defaultCwd;
+    const slot: SessionSlot = {
+      scope,
+      pending: [],
+      active: undefined,
+      draining: undefined,
+      batchTimer: undefined,
+      idleTimer: undefined,
+      responder: undefined,
+      ownsResponder: false,
+      cwd,
+      publisher: this.makePublisher(cwd),
+      instructions: this.instructionsFor(cwd),
+      sessionGap: undefined,
+      pendingHandoff: undefined,
+      freshLane: undefined,
+      newSessionNote: false,
+      lastCompactWindow: undefined,
+    };
+    this.slots.set(scope, slot);
+    return slot;
+  }
+
+  private anyActiveSlot(): boolean {
+    for (const slot of this.slots.values()) if (slot.active) return true;
+    return false;
+  }
+
+  private anyPendingMessages(): boolean {
+    for (const slot of this.slots.values()) if (slot.pending.length > 0) return true;
+    return false;
+  }
+
+  private activeSlotForMessage(messageId: string): SessionSlot | undefined {
+    for (const slot of this.slots.values()) {
+      if (slot.active?.messages.some((message) => message.id === messageId)) return slot;
+    }
+    return undefined;
+  }
+
+  private effectiveMaxConcurrency(): number {
+    if (this.options.provider === "openclaw") return 1;
+    if (this.room.supportsConcurrentSessions === false) return 1;
+    return this.tuning.maxConcurrentSessions;
+  }
+
+  private hasWaitingResumeInScope(scope: string): boolean {
+    for (const value of this.waitingScopes.values()) if (value === scope) return true;
+    return false;
+  }
+
+  private cancelSlotIdleTimer(slot: SessionSlot): void {
+    if (!slot.idleTimer) return;
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
+  }
+
+  private scheduleSlotIdleClose(slot: SessionSlot): void {
+    if (
+      slot.scope === MAIN_LANE ||
+      !slot.ownsResponder ||
+      !slot.responder ||
+      this.tuning.idleSlotMs <= 0 ||
+      this.stopped
+    )
+      return;
+    if (slot.active || slot.pending.length > 0 || this.hasWaitingResumeInScope(slot.scope)) return;
+    this.cancelSlotIdleTimer(slot);
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = undefined;
+      if (
+        this.stopped ||
+        slot.active ||
+        slot.pending.length > 0 ||
+        this.hasWaitingResumeInScope(slot.scope) ||
+        !slot.ownsResponder ||
+        !slot.responder
+      )
+        return;
+      const stale = slot.responder;
+      slot.responder = undefined;
+      slot.ownsResponder = false;
+      void stale.close?.().catch(() => undefined);
+    }, this.tuning.idleSlotMs);
+    slot.idleTimer.unref?.();
+  }
+
+  private ensureSlotResponder(slot: SessionSlot): AgentResponder {
+    this.cancelSlotIdleTimer(slot);
+    if (slot.responder) return slot.responder;
+    if (slot.scope === MAIN_LANE) {
+      slot.responder = this.responder;
+      slot.ownsResponder = true;
+      return slot.responder;
+    }
+    const cwd = slot.cwd ?? this.defaultCwd;
+    if (this.options.createResponder && cwd !== undefined) {
+      slot.responder = this.options.createResponder(cwd, slot.scope);
+      slot.ownsResponder = true;
+      return slot.responder;
+    }
+    if (this.options.createResponder) {
+      slot.responder = this.options.createResponder("", slot.scope);
+      slot.ownsResponder = true;
+      return slot.responder;
+    }
+    if (this.options.taskWorkspace?.responder && cwd && this.effectiveMaxConcurrency() > 1) {
+      slot.responder = this.options.taskWorkspace.responder(cwd, slot.scope);
+      slot.ownsResponder = true;
+      return slot.responder;
+    }
+    // 兼容单测或不支持并发的 Provider：串行模式下借用主 Responder（不单独 close）
+    slot.responder = this.mainSlot.responder ?? this.responder;
+    slot.ownsResponder = false;
+    return slot.responder;
+  }
+
+  private async acquireSlotPermit(slot: SessionSlot): Promise<boolean> {
+    while (
+      !this.stopped &&
+      slot.pending.length > 0 &&
+      this.runningSlots >= this.effectiveMaxConcurrency()
+    ) {
+      await new Promise<void>((resolve) => {
+        this.slotWaiters.push(resolve);
+      });
+    }
+    if (this.stopped || slot.pending.length === 0) {
+      this.wakeSlotWaiters();
+      return false;
+    }
+    this.runningSlots += 1;
+    return true;
+  }
+
+  private releaseSlotPermit(): void {
+    this.runningSlots = Math.max(0, this.runningSlots - 1);
+    this.wakeSlotWaiters();
+  }
+
+  private wakeSlotWaiters(): void {
+    while (
+      this.slotWaiters.length > 0 &&
+      (this.stopped || this.runningSlots < this.effectiveMaxConcurrency())
+    ) {
+      this.slotWaiters.shift()?.();
+    }
+  }
+
+  /** 告诉服务端这个房间指定会话当前的 Provider 会话，人可以在终端里接着它 */
+  private reportSession(scope = MAIN_LANE): void {
+    if (!this.state) return;
+    const data = this.slotState(scope);
+    const cwd = data.workspace ?? this.slots.get(scope)?.cwd ?? this.options.cwd;
+    if (data.threadId && cwd) {
+      this.room.reportSession(data.threadId, cwd, scope === MAIN_LANE ? undefined : scope);
+    }
+  }
+
+  private reportAllSessions(): void {
+    for (const scope of this.allKnownScopes()) this.reportSession(scope);
   }
 
   /** 没有正在执行、排队或待恢复的回合时返回；切换房间工作区前用它等这一轮做完 */
   async whenIdle(pollMs = 500): Promise<void> {
-    while (!this.stopped && (this.active || this.pending.length > 0 || this.state?.inflight)) {
+    while (
+      !this.stopped &&
+      (this.anyActiveSlot() ||
+        this.anyPendingMessages() ||
+        (this.state && this.allInflights().length > 0))
+    ) {
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
-    if (this.batchTimer) clearTimeout(this.batchTimer);
+    this.wakeSlotWaiters();
+    for (const slot of this.slots.values()) {
+      if (slot.batchTimer) {
+        clearTimeout(slot.batchTimer);
+        slot.batchTimer = undefined;
+      }
+      this.cancelSlotIdleTimer(slot);
+    }
     for (const timer of new Set(this.waitingResume.values())) clearTimeout(timer);
     this.waitingResume.clear();
+    this.waitingScopes.clear();
     for (const heartbeat of this.waitingHeartbeats.values()) clearInterval(heartbeat);
     this.waitingHeartbeats.clear();
     this.queuedRunning.clear();
     this.releaseQueued([]);
-    // 停止进程时中断正在进行的回合；执行意图会在中断回报后清除
-    this.active?.controller.abort();
-    await this.draining?.catch(() => undefined);
+    // 停止进程时中断所有正在进行的回合；执行意图会在中断回报后清除
+    for (const slot of this.slots.values()) slot.active?.controller.abort();
+    await Promise.allSettled(
+      [...this.slots.values()].map((slot) => slot.draining ?? Promise.resolve()),
+    );
     await this.saveUndelivered();
     this.room.stop();
-    await this.responder.close?.();
+    const closed = new Set<AgentResponder>();
+    for (const slot of this.slots.values()) {
+      if (slot.ownsResponder && slot.responder && !closed.has(slot.responder)) {
+        closed.add(slot.responder);
+        await slot.responder.close?.();
+      }
+    }
+    if (!closed.has(this.responder)) await this.responder.close?.();
   }
 
   /** 连接断开时产生、还没送达的终态回报（比如停止回报）落盘，进程退出也不丢 */
@@ -864,13 +1196,18 @@ export class AgentBridge {
       }
       if (queued.has(report.messageId)) continue;
       // 这一轮可能正在等待下面的落盘，稍后会连同用量一起发。
-      if (this.active?.messages.some((message) => message.id === report.messageId)) continue;
+      if (this.activeSlotForMessage(report.messageId)) continue;
       this.room.report({ ...report, attempt });
     }
     if (!this.room.supportsUsageReceipts) return;
     for (const [usageId, { messageId, usage }] of Object.entries(this.state.pendingUsage ?? {})) {
       // 当前交付还在进行，会随最终状态上报，不能提前把结局记成成功。
-      if (this.active?.turn?.usageId === usageId && !this.active.turn.reported) continue;
+      if (
+        [...this.slots.values()].some(
+          (slot) => slot.active?.turn?.usageId === usageId && !slot.active.turn.reported,
+        )
+      )
+        continue;
       const invocation = open.get(messageId);
       // 回执到达前退出，但原回复实际已入库。重试后的状态不代表上次的结果。
       const confirmed = invocation?.attempts === 1 && invocation.status === "completed";
@@ -887,118 +1224,130 @@ export class AgentBridge {
 
   /**
    * 上次进程中途退出。确认能安全继续、旧进程已退出且次数未用完，才接回任务。
-   * 启动、执行或投递结果不确定时交给人核对。
+   * 启动、执行或投递结果不确定时交给人核对。支持多子会话并发分槽恢复。
    */
   private async recoverInterruptedExecution(): Promise<void> {
     // 老版本只存了工具记录，没有轮次的记录只能归到首轮。已有执行意图的交给下面的恢复流程。
     for (const id of Object.keys(this.state.pendingTools ?? {})) this.interruptedWaits.set(id, 1);
     for (const [id, attempt] of Object.entries(this.state.waitingAttempts ?? {}))
       this.interruptedWaits.set(id, attempt);
-    const inflight = this.state.inflight;
-    if (!inflight) return;
-    for (const id of inflight.messageIds) {
-      this.interruptedWaits.delete(id);
-      this.dispatchAttempts.set(id, inflight.attempts?.[id] ?? 1);
-    }
-    const interrupted =
-      inflight.deliveryUsageId && this.state.pendingUsage?.[inflight.deliveryUsageId];
-    if (interrupted) interrupted.usage.outcome = "uncertain";
-    // 接着做时回到原来那一道（服务端快照里的 laneKey 到了也会是同一个）
-    if (inflight.laneKey)
-      for (const messageId of inflight.messageIds) this.laneKeys.set(messageId, inflight.laneKey);
-    const pids = inflight.runtimePids ?? [];
+    const entries = this.allInflights();
+    if (entries.length === 0) return;
+    const allPids = [...new Set(entries.flatMap(({ inflight }) => inflight.runtimePids ?? []))];
     const deadline = Date.now() + this.tuning.runtimeExitGraceMs;
-    while (anyProcessAlive(pids) && Date.now() < deadline) {
+    while (anyProcessAlive(allPids) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    const runtimeAlive = anyProcessAlive(pids);
-    const resumes = this.state.crashResumes ?? {};
-    const used = Math.max(0, ...inflight.messageIds.map((id) => resumes[id] ?? 0));
-    // 选目录时退出，上一轮的记录尚未交给这次执行。用它核对风险，实际接入哪一道仍留给 runBatch。
-    const waiting = this.state.pendingTools?.[inflight.messageIds[0]!];
-    const history = waiting?.executionId === inflight.executionId ? waiting : inflight;
-    // 改过东西也能接着做：只要会话还在（它记得已经做到哪），且中断那一刻没有撤不回的对外操作正在跑
-    const steps = history.steps ?? [];
-    const irreversibleInFlight = steps.some((step) => step.irreversible && !step.done);
-    const continuable = !history.mutated || (Boolean(history.threadId) && !irreversibleInFlight);
-    const resumable =
-      !inflight.delivering &&
-      !inflight.pendingTurnStart &&
-      continuable &&
-      !runtimeAlive &&
-      used < this.tuning.crashResumeLimit;
-    if (resumable) {
-      this.log(
-        `[hive] 检测到上次执行中断（${inflight.messageIds.length} 条提及，开始于 ${inflight.startedAt}），${inflight.mutated ? "接着原会话" : "这一轮没有副作用，"}连上后自动继续（第 ${used + 1}/${this.tuning.crashResumeLimit} 次）。`,
-      );
-      if ((inflight.toolUsed || inflight.mutated) && inflight.threadId)
-        this.state.threadId = inflight.threadId;
-      if (inflight.toolUsed || inflight.mutated)
-        this.saveToolHistory(inflight.messageIds, inflight);
-      for (const messageId of inflight.messageIds) {
-        this.rememberWaiting(messageId);
-        this.crashResumable.set(messageId, used + 1);
-        resumes[messageId] = used + 1;
-        if (inflight.mutated)
-          this.crashNotes.set(messageId, {
-            steps,
-            ...(inflight.threadId ? { threadId: inflight.threadId } : {}),
-            ...(inflight.cwd ? { cwd: inflight.cwd } : {}),
-          });
+    for (const { scope, inflight } of entries) {
+      const slotData = this.slotState(scope);
+      for (const id of inflight.messageIds) {
+        this.interruptedWaits.delete(id);
+        this.dispatchAttempts.set(id, inflight.attempts?.[id] ?? 1);
       }
-      this.state.crashResumes = resumes;
-      this.crashResumeMinSeq = inflight.minSeq;
-    } else {
-      const why = inflight.delivering
-        ? "这一轮已执行完，回复是否送达尚未确认"
-        : inflight.pendingTurnStart
-          ? "回合启动未确认，工具可能已经执行"
-          : runtimeAlive
-            ? "原运行时进程还没退出"
-            : !continuable
-              ? irreversibleInFlight
-                ? "中断时一个撤不回的对外操作正在执行"
-                : "这一轮有改动且没有可接续的会话"
-              : `已自动恢复过 ${used} 次`;
-      this.log(
-        `[hive] 检测到上次执行中断（${inflight.messageIds.length} 条提及，开始于 ${inflight.startedAt}），${why}，结果未知，不会自动重跑。`,
-      );
-      // 旧进程还活着要最先判断：其余几种都允许人点「继续」，它活着时继续会让同一任务并行跑两份
-      const pending = steps.find((step) => step.irreversible && !step.done);
-      const text = runtimeAlive
-        ? bridgeText("bridge.crashedRuntimeAlive")
-        : inflight.delivering
-          ? bridgeText("bridge.uncertain", { reason: "这一轮已执行完，回复是否送达尚未确认。" })
-          : inflight.pendingTurnStart
-            ? bridgeText("bridge.uncertain", {
-                reason: "回合启动未确认，工具可能已经执行，请先核对结果。",
-              })
-            : pending
-              ? bridgeText("bridge.crashedIrreversible", { step: pending.summary })
-              : used > 0
-                ? bridgeText("bridge.crashedAfterResume", { count: used })
-                : bridgeText("bridge.crashedMidTurn");
-      // 人之后点「继续」要接上中断的那一轮的会话（目录没变时）：它可能是这一轮新开的，还没写进 state
-      if (
-        inflight.threadId &&
+      const interrupted =
+        inflight.deliveryUsageId && this.state.pendingUsage?.[inflight.deliveryUsageId];
+      if (interrupted) interrupted.usage.outcome = "uncertain";
+      // 接着做时回到原来那一道（服务端快照里的 laneKey 到了也会是同一个）
+      if (inflight.laneKey)
+        for (const messageId of inflight.messageIds) this.laneKeys.set(messageId, inflight.laneKey);
+      const pids = inflight.runtimePids ?? [];
+      const runtimeAlive = anyProcessAlive(pids);
+      const resumes = this.state.crashResumes ?? {};
+      const used = Math.max(0, ...inflight.messageIds.map((id) => resumes[id] ?? 0));
+      // 选目录时退出，上一轮的记录尚未交给这次执行。用它核对风险，实际接入哪一道仍留给 runBatch。
+      const waiting = this.state.pendingTools?.[inflight.messageIds[0]!];
+      const history = waiting?.executionId === inflight.executionId ? waiting : inflight;
+      // 改过东西也能接着做：只要会话还在（它记得已经做到哪），且中断那一刻没有撤不回的对外操作正在跑
+      const steps = history.steps ?? [];
+      const irreversibleInFlight = steps.some((step) => step.irreversible && !step.done);
+      const continuable = !history.mutated || (Boolean(history.threadId) && !irreversibleInFlight);
+      const resumable =
+        !inflight.delivering &&
+        !inflight.pendingTurnStart &&
+        continuable &&
         !runtimeAlive &&
-        (!inflight.cwd || !this.options.cwd || inflight.cwd === this.options.cwd)
-      )
-        this.state.threadId = inflight.threadId;
-      for (const messageId of inflight.messageIds) {
-        // 此时尚未加入房间。先记在原轮次下，等快照确认仍归这一轮后才上报。
-        (this.state.undeliveredReports ??= {})[messageId] = {
-          messageId,
-          attempt: inflight.attempts?.[messageId] ?? 1,
-          status: "uncertain",
-          ...said(text),
-        };
-        this.rememberProcessed(messageId);
-        // 人之后点「继续」时交给 Agent：中断前做过哪些改动、哪一步可能没做完（跨重启也要在）
-        if (!runtimeAlive) this.rememberInterruptedSteps(messageId, steps);
+        used < this.tuning.crashResumeLimit;
+      if (resumable) {
+        this.log(
+          `[hive] 检测到上次执行中断（${inflight.messageIds.length} 条提及，开始于 ${inflight.startedAt}），${inflight.mutated ? "接着原会话" : "这一轮没有副作用，"}连上后自动继续（第 ${used + 1}/${this.tuning.crashResumeLimit} 次）。`,
+        );
+        if ((inflight.toolUsed || inflight.mutated) && inflight.threadId)
+          slotData.threadId = inflight.threadId;
+        if (inflight.toolUsed || inflight.mutated)
+          this.saveToolHistory(inflight.messageIds, inflight);
+        for (const messageId of inflight.messageIds) {
+          this.rememberWaiting(messageId);
+          this.crashResumable.set(messageId, used + 1);
+          resumes[messageId] = used + 1;
+          if (inflight.mutated)
+            this.crashNotes.set(messageId, {
+              steps,
+              ...(inflight.threadId ? { threadId: inflight.threadId } : {}),
+              ...(inflight.cwd ? { cwd: inflight.cwd } : {}),
+            });
+        }
+        this.state.crashResumes = resumes;
+        if (inflight.minSeq !== undefined) {
+          this.crashResumeMinSeq =
+            this.crashResumeMinSeq === undefined
+              ? inflight.minSeq
+              : Math.min(this.crashResumeMinSeq, inflight.minSeq);
+        }
+      } else {
+        const why = inflight.delivering
+          ? "这一轮已执行完，回复是否送达尚未确认"
+          : inflight.pendingTurnStart
+            ? "回合启动未确认，工具可能已经执行"
+            : runtimeAlive
+              ? "原运行时进程还没退出"
+              : !continuable
+                ? irreversibleInFlight
+                  ? "中断时一个撤不回的对外操作正在执行"
+                  : "这一轮有改动且没有可接续的会话"
+                : `已自动恢复过 ${used} 次`;
+        this.log(
+          `[hive] 检测到上次执行中断（${inflight.messageIds.length} 条提及，开始于 ${inflight.startedAt}），${why}，结果未知，不会自动重跑。`,
+        );
+        // 旧进程还活着要最先判断：其余几种都允许人点「继续」，它活着时继续会让同一任务并行跑两份
+        const pending = steps.find((step) => step.irreversible && !step.done);
+        const text = runtimeAlive
+          ? bridgeText("bridge.crashedRuntimeAlive")
+          : inflight.delivering
+            ? bridgeText("bridge.uncertain", { reason: "这一轮已执行完，回复是否送达尚未确认。" })
+            : inflight.pendingTurnStart
+              ? bridgeText("bridge.uncertain", {
+                  reason: "回合启动未确认，工具可能已经执行，请先核对结果。",
+                })
+              : pending
+                ? bridgeText("bridge.crashedIrreversible", { step: pending.summary })
+                : used > 0
+                  ? bridgeText("bridge.crashedAfterResume", { count: used })
+                  : bridgeText("bridge.crashedMidTurn");
+        // 人之后点「继续」要接上中断的那一轮的会话（目录没变时）：它可能是这一轮新开的，还没写进 state
+        const slotCwd = slotData.workspace ?? this.defaultCwd;
+        if (
+          inflight.threadId &&
+          !runtimeAlive &&
+          (!inflight.cwd || !slotCwd || inflight.cwd === slotCwd)
+        )
+          slotData.threadId = inflight.threadId;
+        for (const messageId of inflight.messageIds) {
+          // 此时尚未加入房间。先记在原轮次下，等快照确认仍归这一轮后才上报。
+          (this.state.undeliveredReports ??= {})[messageId] = {
+            messageId,
+            attempt: inflight.attempts?.[messageId] ?? 1,
+            status: "uncertain",
+            ...said(text),
+          };
+          this.rememberProcessed(messageId);
+          // 人之后点「继续」时交给 Agent：中断前做过哪些改动、哪一步可能没做完（跨重启也要在）
+          if (!runtimeAlive) this.rememberInterruptedSteps(messageId, steps);
+        }
       }
+      this.setInflight(scope, undefined);
     }
     delete this.state.inflight;
+    delete this.state.inflights;
     await this.store.save(this.state);
   }
 
@@ -1200,7 +1549,7 @@ export class AgentBridge {
     }
     if (snapshot.invocations) this.reconcileInterruptedWaits(known);
     for (const id of stopping) {
-      if (!this.active?.cancelled.has(id)) this.cancel(id, stopping);
+      if (!this.activeSlotForMessage(id)?.active?.cancelled.has(id)) this.cancel(id, stopping);
     }
     for (const message of snapshot.messages) if (message.deletedAt) this.onRecalled(message.id);
     const missed = await this.room.fetchMessages(this.state.lastProcessedSeq);
@@ -1260,12 +1609,12 @@ export class AgentBridge {
   }
 
   private isLocal(messageId: string): boolean {
-    return (
-      this.waitingResume.has(messageId) ||
-      this.steering.has(messageId) ||
-      this.pending.some((message) => message.id === messageId) ||
-      Boolean(this.active?.messages.some((message) => message.id === messageId))
-    );
+    if (this.waitingResume.has(messageId) || this.steering.has(messageId)) return true;
+    for (const slot of this.slots.values()) {
+      if (slot.pending.some((message) => message.id === messageId)) return true;
+      if (slot.active?.messages.some((message) => message.id === messageId)) return true;
+    }
+    return false;
   }
 
   private enqueue(
@@ -1273,23 +1622,25 @@ export class AgentBridge {
     options: { retry?: boolean; invited?: boolean; steer?: boolean; first?: boolean } = {},
   ): void {
     if (this.stopped) return;
+    const slot = this.slotOf(this.scopeOf(message));
+    this.cancelSlotIdleTimer(slot);
     // 停下当前，改做这条：排到队首，下一轮只做它（不和别的排队消息合在一起）
     if (options.first) {
       this.soloNext.add(message.id);
-      const index = this.pending.findIndex((item) => item.id === message.id);
-      if (index > 0) this.pending.unshift(...this.pending.splice(index, 1));
+      const index = slot.pending.findIndex((item) => item.id === message.id);
+      if (index > 0) slot.pending.unshift(...slot.pending.splice(index, 1));
       if (index >= 0) return;
     }
     // 人要求引导：已经在排队的从队里拿出来用来引导当前任务；不能插就留在队里并说明原因
-    if (options.steer && this.pending.some((item) => item.id === message.id)) {
-      if (this.canSteer(message)) {
-        this.pending.splice(
-          this.pending.findIndex((item) => item.id === message.id),
+    if (options.steer && slot.pending.some((item) => item.id === message.id)) {
+      if (this.canSteer(slot, message)) {
+        slot.pending.splice(
+          slot.pending.findIndex((item) => item.id === message.id),
           1,
         );
-        void this.steerIntoActive(this.active!, message);
+        void this.steerIntoActive(slot, slot.active!, message);
       } else {
-        this.reportNotSteered(message);
+        this.reportNotSteered(slot, message);
       }
       return;
     }
@@ -1331,27 +1682,28 @@ export class AgentBridge {
     this.room.report({ messageId: message.id, status: "received" });
     // 默认排队；只有人明确要求（引导当前任务、发送并引导、Agent 开了自动引导）才插进正在执行的这一轮
     if (options.steer) {
-      if (this.canSteer(message)) {
-        void this.steerIntoActive(this.active!, message);
+      if (this.canSteer(slot, message)) {
+        void this.steerIntoActive(slot, slot.active!, message);
         return;
       }
-      this.reportNotSteered(message);
+      this.reportNotSteered(slot, message);
     }
-    if (this.soloNext.has(message.id)) this.pending.unshift(message);
-    else this.pending.push(message);
-    this.scheduleDrain(this.tuning.batchWindowMs);
+    if (this.soloNext.has(message.id)) slot.pending.unshift(message);
+    else slot.pending.push(message);
+    this.scheduleDrain(slot, this.tuning.batchWindowMs);
   }
 
   /** 有正在执行、还能吸收新消息的一轮，而且这个运行时支持引导 */
-  private canSteer(message?: ChatMessage): boolean {
+  private canSteer(slot: SessionSlot, message?: ChatMessage): boolean {
+    const runtime = slot.responder ?? this.mainSlot.responder;
     return Boolean(
       !message?.gitHandoff &&
-      !this.active?.messages[0]?.gitHandoff &&
-      this.active?.accepting &&
-      this.responder.steer &&
-      !this.active.controller.signal.aborted &&
+      !slot.active?.messages[0]?.gitHandoff &&
+      slot.active?.accepting &&
+      runtime?.steer &&
+      !slot.active.controller.signal.aborted &&
       // 只插进同一道的那一轮：别的道的消息要在自己的会话里做
-      (!message || this.laneOf(message) === this.active.lane),
+      (!message || this.laneOf(message) === slot.active.lane),
     );
   }
 
@@ -1377,7 +1729,7 @@ export class AgentBridge {
     };
   }
 
-  private takeWorkspaceNote(messages: ChatMessage[]): string | undefined {
+  private takeWorkspaceNote(slot: SessionSlot, messages: ChatMessage[]): string | undefined {
     const notices = messages.flatMap((message) => {
       const notice = this.workspaceNotices.get(message.id);
       if (!notice) return [];
@@ -1393,7 +1745,7 @@ export class AgentBridge {
     });
     const notice = notices[0];
     if (!notice) return undefined;
-    return `（系统提示）你上次用的任务目录 ${notice.path} 不能再用：${notice.reason}\n这次没有沿用它，你现在在房间的默认工作目录 ${this.options.cwd ?? this.defaultCwd ?? ""}。这一轮要改代码、提交，先用 hive_worktree_create 以新的 slug 建任务目录，再按 runtimeHandoff 到新目录里做；不要在默认工作目录里改代码，也不要回旧目录里切分支。只读的查询、回答不受影响。`;
+    return `（系统提示）你上次用的任务目录 ${notice.path} 不能再用：${notice.reason}\n这次没有沿用它，你现在在房间的默认工作目录 ${slot.cwd ?? this.defaultCwd ?? ""}。这一轮要改代码、提交，先用 hive_worktree_create 以新的 slug 建任务目录，再按 runtimeHandoff 到新目录里做；不要在默认工作目录里改代码，也不要回旧目录里切分支。只读的查询、回答不受影响。`;
   }
 
   private async taskWorkspaces(
@@ -1418,9 +1770,10 @@ export class AgentBridge {
   }
 
   private async selectTaskWorkspace(
+    slot: SessionSlot,
     messageId: string,
     prepared?: { path: TaskWorkspaceSelection },
-    lane = this.currentLane(),
+    lane = this.currentLane(slot.scope),
   ): Promise<boolean> {
     const runtime = this.options.taskWorkspace;
     if (!runtime || !this.defaultCwd) return false;
@@ -1428,22 +1781,56 @@ export class AgentBridge {
       (prepared ? prepared.path : await runtime.resolve(messageId, this.noticeSink)) ??
       this.defaultCwd;
     if (selected instanceof TaskWorkspaceRemovedError) throw selected;
-    const changed = selected !== this.options.cwd;
+    const independent =
+      slot.scope === MAIN_LANE ||
+      slot.ownsResponder ||
+      Boolean(this.options.createResponder) ||
+      this.effectiveMaxConcurrency() > 1;
+    const currentCwd = independent ? slot.cwd : this.mainSlot.cwd;
+    const changed = selected !== currentCwd;
     if (changed) {
-      await this.responder.close?.();
-      this.responder = runtime.responder(selected);
-      this.options.cwd = selected;
-      this.publisher = new AttachmentPublisher({
-        serverUrl: this.options.serverUrl,
-        roomId: this.options.roomId,
-        token: this.options.token,
-        cwd: selected,
-        access: this.options.access ?? "read-only",
-      });
+      if (independent) {
+        if (slot.ownsResponder && slot.responder) await slot.responder.close?.();
+        slot.responder =
+          slot.scope === MAIN_LANE
+            ? runtime.responder(selected)
+            : runtime.responder(selected, slot.scope);
+        slot.ownsResponder = true;
+        slot.cwd = selected;
+        slot.publisher = this.makePublisher(selected);
+        if (slot.scope === MAIN_LANE) {
+          this.responder = slot.responder;
+          this.options.cwd = selected;
+        }
+      } else {
+        if (this.mainSlot.ownsResponder && this.mainSlot.responder)
+          await this.mainSlot.responder.close?.();
+        const next =
+          slot.scope === MAIN_LANE
+            ? runtime.responder(selected)
+            : runtime.responder(selected, slot.scope);
+        this.mainSlot.responder = next;
+        this.mainSlot.ownsResponder = true;
+        this.mainSlot.cwd = selected;
+        this.mainSlot.publisher = this.makePublisher(selected);
+        this.mainSlot.instructions = this.instructionsFor(selected);
+        this.responder = next;
+        this.options.cwd = selected;
+        slot.responder = next;
+        slot.ownsResponder = false;
+        slot.cwd = selected;
+        slot.publisher = this.makePublisher(selected);
+      }
+    } else if (!independent) {
+      slot.responder = this.mainSlot.responder ?? this.responder;
+      slot.ownsResponder = false;
+      slot.cwd = selected;
+      slot.publisher = this.makePublisher(selected);
     }
-    if (selected !== this.state.workspace || lane !== this.currentLane())
-      this.switchSession(selected, lane);
-    this.rebuildInstructions();
+    const slotData = this.slotState(slot.scope);
+    if (selected !== slotData.workspace || lane !== this.currentLane(slot.scope))
+      this.switchSession(slot, selected, lane);
+    slot.instructions = this.instructionsFor(slot.cwd);
     await this.store.save(this.state);
     return changed;
   }
@@ -1454,59 +1841,65 @@ export class AgentBridge {
     return message.sessionId ? `session/${message.sessionId}/${task}` : task;
   }
 
-  /** 当前会话所在的那一道 */
-  private currentLane(): string {
-    return this.state.lane ?? MAIN_LANE;
+  private defaultLane(scope: string): string {
+    return scope === MAIN_LANE ? MAIN_LANE : `session/${scope}/${MAIN_LANE}`;
+  }
+
+  /** 指定会话槽当前所在的那一道 */
+  private currentLane(scope = MAIN_LANE): string {
+    return this.slotState(scope).lane ?? this.defaultLane(scope);
   }
 
   /**
    * 换会话：换任务目录或换到另一道（子任务）时，原来那段会话先收起来；要去的目录 + 道以前有会话就接回，
    * 没有才从新会话开始。这样进任务目录做完、再回房间工作区时，原来那段对话还在；
-   * 子任务在自己的会话里做，不把房间主对话越拉越长。
+   * 子任务在自己的会话里做，不把房间主对话越拉越长。每个房间子会话槽各自独立切换，互不干扰。
    */
-  private switchSession(workspace: string | undefined, lane = this.currentLane()): void {
-    const state = this.state;
-    const from = { workspace: state.workspace ?? "", lane: this.currentLane() };
+  private switchSession(
+    slot: SessionSlot,
+    workspace: string | undefined,
+    lane = this.currentLane(slot.scope),
+  ): void {
+    const slotData = this.slotState(slot.scope);
+    const from = { workspace: slotData.workspace ?? "", lane: this.currentLane(slot.scope) };
     const to = { workspace: workspace ?? "", lane };
     const same = (item: ParkedSession, key: { workspace: string; lane: string }) =>
       item.workspace === key.workspace && (item.lane ?? MAIN_LANE) === key.lane;
-    const parked = (state.parkedSessions ?? []).filter(
+    const currentSeq = this.state.roomSessionSeqs?.[slot.scope] ?? this.state.lastProcessedSeq;
+    const parked = (this.state.parkedSessions ?? []).filter(
       (item) => !same(item, to) && !same(item, from),
     );
-    if (state.threadId) {
+    if (slotData.threadId) {
       parked.push({
         workspace: from.workspace,
         ...(from.lane !== MAIN_LANE ? { lane: from.lane } : {}),
-        threadId: state.threadId,
-        seenSeq: state.lastProcessedSeq,
-        ...(state.topicSeq !== undefined ? { topicSeq: state.topicSeq } : {}),
+        threadId: slotData.threadId,
+        seenSeq: currentSeq,
+        ...(slotData.topicSeq !== undefined ? { topicSeq: slotData.topicSeq } : {}),
         parkedAt: new Date().toISOString(),
-        ...(state.promptContext?.threadId === state.threadId
-          ? { promptContext: state.promptContext }
+        ...(slotData.promptContext?.threadId === slotData.threadId
+          ? { promptContext: slotData.promptContext }
           : {}),
-        ...(state.instructionsDigest ? { instructionsDigest: state.instructionsDigest } : {}),
-        ...(state.briefTurns !== undefined ? { briefTurns: state.briefTurns } : {}),
-        ...(state.lastFullPromptAt ? { lastFullPromptAt: state.lastFullPromptAt } : {}),
-        ...(state.lastTurnEndedAt ? { lastTurnEndedAt: state.lastTurnEndedAt } : {}),
-        ...(state.lastRequestAt ? { lastRequestAt: state.lastRequestAt } : {}),
-        ...(state.lastCacheTtlMs !== undefined ? { lastCacheTtlMs: state.lastCacheTtlMs } : {}),
-        ...(state.sessionCost?.threadId === state.threadId
-          ? { sessionCost: state.sessionCost }
+        ...(slotData.instructionsDigest ? { instructionsDigest: slotData.instructionsDigest } : {}),
+        ...(slotData.briefTurns !== undefined ? { briefTurns: slotData.briefTurns } : {}),
+        ...(slotData.lastFullPromptAt ? { lastFullPromptAt: slotData.lastFullPromptAt } : {}),
+        ...(slotData.lastTurnEndedAt ? { lastTurnEndedAt: slotData.lastTurnEndedAt } : {}),
+        ...(slotData.lastRequestAt ? { lastRequestAt: slotData.lastRequestAt } : {}),
+        ...(slotData.lastCacheTtlMs !== undefined
+          ? { lastCacheTtlMs: slotData.lastCacheTtlMs }
           : {}),
-        ...(state.sessionStats?.threadId === state.threadId
-          ? { sessionStats: state.sessionStats }
+        ...(slotData.sessionCost?.threadId === slotData.threadId
+          ? { sessionCost: slotData.sessionCost }
           : {}),
-        ...(state.compactedSinceFull ? { compactedSinceFull: true } : {}),
+        ...(slotData.sessionStats?.threadId === slotData.threadId
+          ? { sessionStats: slotData.sessionStats }
+          : {}),
+        ...(slotData.compactedSinceFull ? { compactedSinceFull: true } : {}),
       });
     }
-    const restore = (state.parkedSessions ?? []).find((item) => same(item, to));
-    if (roomSessionOf(from.lane) !== roomSessionOf(to.lane)) {
-      if (restore?.topicSeq !== undefined) state.topicSeq = restore.topicSeq;
-      else delete state.topicSeq;
-    }
+    const restore = (this.state.parkedSessions ?? []).find((item) => same(item, to));
     // 主道的会话最珍贵：超出上限时先丢最早收起的子任务道
-    const fromSession = (item: ParkedSession) =>
-      roomSessionOf(item.lane) === roomSessionOf(from.lane);
+    const fromSession = (item: ParkedSession) => roomSessionOf(item.lane) === slot.scope;
     while (parked.filter(fromSession).length > MAX_PARKED_SESSIONS) {
       const index = parked.findIndex(
         (item) =>
@@ -1514,68 +1907,71 @@ export class AgentBridge {
       );
       parked.splice(index >= 0 ? index : parked.findIndex(fromSession), 1);
     }
-    state.parkedSessions = parked;
-    if (state.parkedSessions.length === 0) delete state.parkedSessions;
-    delete state.threadId;
-    delete state.sessionCost;
-    delete state.promptContext;
-    delete state.instructionsDigest;
-    delete state.lastFullPromptAt;
-    delete state.lastTurnEndedAt;
-    delete state.lastRequestAt;
-    delete state.lastCacheTtlMs;
-    delete state.sessionStats;
+    this.state.parkedSessions = parked;
+    if (this.state.parkedSessions.length === 0) delete this.state.parkedSessions;
+    delete slotData.threadId;
+    delete slotData.sessionCost;
+    delete slotData.promptContext;
+    delete slotData.instructionsDigest;
+    delete slotData.lastFullPromptAt;
+    delete slotData.lastTurnEndedAt;
+    delete slotData.lastRequestAt;
+    delete slotData.lastCacheTtlMs;
+    delete slotData.sessionStats;
     // 压缩标记跟着会话走：留在这里会被下一段会话的首轮全量清掉，切回来就不补发了
-    delete state.compactedSinceFull;
-    state.briefTurns = 0;
-    if (workspace !== undefined) state.workspace = workspace;
-    if (lane === MAIN_LANE) delete state.lane;
-    else state.lane = lane;
-    this.sessionGap = undefined;
-    this.freshLane = undefined;
+    delete slotData.compactedSinceFull;
+    slotData.briefTurns = 0;
+    if (workspace !== undefined) slotData.workspace = workspace;
+    if (lane === this.defaultLane(slot.scope)) delete slotData.lane;
+    else slotData.lane = lane;
+    slot.sessionGap = undefined;
+    slot.freshLane = undefined;
     if (!restore) {
-      if (lane !== MAIN_LANE && !lane.endsWith("/main")) this.freshLane = lane;
+      if (lane !== MAIN_LANE && !lane.endsWith("/main")) slot.freshLane = lane;
       return;
     }
-    state.threadId = restore.threadId;
-    if (restore.promptContext) state.promptContext = restore.promptContext;
-    if (restore.instructionsDigest) state.instructionsDigest = restore.instructionsDigest;
-    if (restore.briefTurns !== undefined) state.briefTurns = restore.briefTurns;
-    if (restore.lastFullPromptAt) state.lastFullPromptAt = restore.lastFullPromptAt;
-    if (restore.lastTurnEndedAt) state.lastTurnEndedAt = restore.lastTurnEndedAt;
-    if (restore.lastRequestAt) state.lastRequestAt = restore.lastRequestAt;
-    if (restore.lastCacheTtlMs !== undefined) state.lastCacheTtlMs = restore.lastCacheTtlMs;
-    if (restore.sessionCost) state.sessionCost = restore.sessionCost;
-    if (restore.sessionStats) state.sessionStats = restore.sessionStats;
-    if (restore.compactedSinceFull) state.compactedSinceFull = true;
+    slotData.threadId = restore.threadId;
+    if (restore.promptContext) slotData.promptContext = restore.promptContext;
+    if (restore.instructionsDigest) slotData.instructionsDigest = restore.instructionsDigest;
+    if (restore.briefTurns !== undefined) slotData.briefTurns = restore.briefTurns;
+    if (restore.lastFullPromptAt) slotData.lastFullPromptAt = restore.lastFullPromptAt;
+    if (restore.lastTurnEndedAt) slotData.lastTurnEndedAt = restore.lastTurnEndedAt;
+    if (restore.lastRequestAt) slotData.lastRequestAt = restore.lastRequestAt;
+    if (restore.lastCacheTtlMs !== undefined) slotData.lastCacheTtlMs = restore.lastCacheTtlMs;
+    if (restore.sessionCost) slotData.sessionCost = restore.sessionCost;
+    if (restore.sessionStats) slotData.sessionStats = restore.sessionStats;
+    if (restore.compactedSinceFull) slotData.compactedSinceFull = true;
     this.log(
-      lane === MAIN_LANE
+      lane === MAIN_LANE || lane.endsWith("/main")
         ? `[hive] 回到 ${to.workspace || "工作目录"}，接回之前在这里的会话`
         : `[hive] 接回子任务 ${lane.slice(0, 8)} 的会话`,
     );
-    if (
-      restore.seenSeq < state.lastProcessedSeq &&
-      roomSessionOf(from.lane) === roomSessionOf(to.lane)
-    )
-      this.sessionGap = {
+    if (restore.seenSeq < currentSeq)
+      slot.sessionGap = {
         threadId: restore.threadId,
         afterSeq: restore.seenSeq,
-        untilSeq: state.lastProcessedSeq,
+        untilSeq: currentSeq,
         lane,
       };
   }
 
   /** 这一轮结束后会话有多长：运行时报了就用它报的，没报就按字符估 */
-  private noteSessionLength(promptText: string, reply: AgentReply, compactWindow?: number): void {
-    if (compactWindow) this.lastCompactWindow = compactWindow;
-    const threadId = this.state.threadId;
+  private noteSessionLength(
+    slot: SessionSlot,
+    promptText: string,
+    reply: AgentReply,
+    compactWindow?: number,
+  ): void {
+    if (compactWindow) slot.lastCompactWindow = compactWindow;
+    const slotData = this.slotState(slot.scope);
+    const threadId = slotData.threadId;
     if (!threadId) return;
     const usage = reply.usage;
     const reported =
       usage?.lastContextTokens ??
       (usage && usage.requests > 0 ? usage.peakContextTokens : undefined);
-    this.state.sessionStats = nextSessionStats({
-      previous: this.state.sessionStats,
+    slotData.sessionStats = nextSessionStats({
+      previous: slotData.sessionStats,
       threadId,
       ...(reported !== undefined ? { contextTokens: reported } : {}),
       promptText,
@@ -1588,8 +1984,19 @@ export class AgentBridge {
    * 回执、提问的回答、中断后接着做的不换：那是同一件活做到一半。
    * Claude、Codex、Bee 默认不换（renewalSettings），长了由运行时自己压缩；房主手动换新不受影响。
    */
-  private async renewMainSession(active: ActiveBatch, context: ChatMessage[]): Promise<void> {
-    if (!this.lanesEnabled || active.lane !== MAIN_LANE || !this.state.threadId || active.toolUsed)
+  private async renewMainSession(
+    slot: SessionSlot,
+    active: ActiveBatch,
+    context: ChatMessage[],
+  ): Promise<void> {
+    const slotData = this.slotState(slot.scope);
+    if (
+      !this.lanesEnabled ||
+      slot.scope !== MAIN_LANE ||
+      active.lane !== MAIN_LANE ||
+      !slotData.threadId ||
+      active.toolUsed
+    )
       return;
     const continuing = active.messages.some(
       (message) =>
@@ -1601,19 +2008,19 @@ export class AgentBridge {
     );
     if (continuing) return;
     const reason = renewalReason({
-      stats: this.state.sessionStats,
-      threadId: this.state.threadId,
+      stats: slotData.sessionStats,
+      threadId: slotData.threadId,
       settings: renewalSettings(process.env, this.options.provider),
-      ...(this.lastCompactWindow ? { compactWindow: this.lastCompactWindow } : {}),
-      ...(this.state.lastTurnEndedAt ? { lastTurnEndedAt: this.state.lastTurnEndedAt } : {}),
-      ...(this.state.lastCacheTtlMs ? { cacheTtlMs: this.state.lastCacheTtlMs } : {}),
+      ...(slot.lastCompactWindow ? { compactWindow: slot.lastCompactWindow } : {}),
+      ...(slotData.lastTurnEndedAt ? { lastTurnEndedAt: slotData.lastTurnEndedAt } : {}),
+      ...(slotData.lastCacheTtlMs ? { cacheTtlMs: slotData.lastCacheTtlMs } : {}),
     });
     if (!reason) return;
     const afterSeq = Math.max(0, this.state.lastProcessedSeq - 300);
     let history: ChatMessage[];
     try {
       history = (await this.room.fetchMessages(afterSeq, MAIN_LANE)).messages.filter(
-        (item) => !item.sessionId && item.seq > (this.state.topicSeq ?? 0),
+        (item) => !item.sessionId && item.seq > (slotData.topicSeq ?? 0),
       );
     } catch {
       // 拿不到房间记录就拼不出摘要：这一轮先不换，下一轮再看
@@ -1625,17 +2032,17 @@ export class AgentBridge {
     const before = history.filter((message) => !triggers.has(message.id));
     // 还有派出去没回执的子任务：回执到了要接着这段会话做，先不换
     if (pendingDelegations(before, this.ownParticipantId).length > 0) return;
-    const previous = this.state.threadId;
-    this.dropSession();
+    const previous = slotData.threadId;
+    this.dropSession(slot.scope);
     const text = buildHandoffSummary({
       messages: before,
       username: this.options.username,
       ownId: this.ownParticipantId,
       reason,
-      ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+      ...(slot.cwd ? { cwd: slot.cwd } : {}),
       afterSeq,
     });
-    this.pendingHandoff = { threadId: previous, text };
+    slot.pendingHandoff = { threadId: previous, text };
     this.log(
       `[hive] 房间主对话换新会话（${describeRenewal(reason)}），附交接摘要 ${text.length} 字`,
     );
@@ -1650,37 +2057,42 @@ export class AgentBridge {
     await this.store.save(this.state);
   }
 
-  /** 丢掉当前这一道的会话（换新），消息游标、收起的别的会话都保留 */
-  private dropSession(): void {
-    const state = this.state;
-    delete state.threadId;
-    delete state.promptContext;
-    delete state.instructionsDigest;
-    delete state.lastFullPromptAt;
-    delete state.lastTurnEndedAt;
-    delete state.lastRequestAt;
-    delete state.lastCacheTtlMs;
-    delete state.sessionStats;
-    delete state.compactedSinceFull;
-    state.briefTurns = 0;
+  /** 丢掉指定房间会话槽的当前会话（换新），消息游标、收起的别的会话都保留 */
+  private dropSession(scope = MAIN_LANE): void {
+    const slotData = this.slotState(scope);
+    delete slotData.threadId;
+    delete slotData.promptContext;
+    delete slotData.instructionsDigest;
+    delete slotData.lastFullPromptAt;
+    delete slotData.lastTurnEndedAt;
+    delete slotData.lastRequestAt;
+    delete slotData.lastCacheTtlMs;
+    delete slotData.sessionStats;
+    delete slotData.compactedSinceFull;
+    slotData.briefTurns = 0;
   }
 
   /** 主道刚换新：这一轮开头附上交接摘要，只用一次 */
-  private takeHandoffNote(): string | undefined {
-    const handoff = this.pendingHandoff;
-    this.pendingHandoff = undefined;
-    if (!handoff || this.state.threadId) return undefined;
+  private takeHandoffNote(slot: SessionSlot): string | undefined {
+    const handoff = slot.pendingHandoff;
+    slot.pendingHandoff = undefined;
+    if (!handoff || this.slotState(slot.scope).threadId) return undefined;
     return handoff.text;
   }
 
   /**
-   * 房主给它换新会话（设置面板、成员右键菜单里的「换新会话」）：丢掉在这个房间所有的会话，
-   * 下一轮带着完整上下文从新会话开始，聊天记录不动。正在做事（执行中、等人回答）时不打断：
-   * 先记下并应答，这一轮结束后再换（见 runBatch 收尾）；空闲就马上换。
+   * 房主给它换新会话（设置面板、成员右键菜单里的「换新会话」）：
+   * - 指定 sessionScope 时只换该房间会话（主对话或某个子会话），互不打断其他并发会话；
+   * - 未指定时丢掉在这个房间所有的会话。
+   * 正在做事时不打断：先记下并应答，这一轮结束后再换（见 runBatch 收尾）；空闲就马上换。
    */
-  private async requestNewSession(requestId: string): Promise<void> {
+  private async requestNewSession(requestId: string, sessionScope?: string): Promise<void> {
     if (!this.state) return;
-    this.state.newSessionRequested = new Date().toISOString();
+    if (sessionScope) {
+      (this.state.newSessionRequestedSessions ??= {})[sessionScope] = new Date().toISOString();
+    } else {
+      this.state.newSessionRequested = new Date().toISOString();
+    }
     // 先落盘再应答：做完之前进程退出，下次启动时照样换
     await this.store
       .save(this.state)
@@ -1689,71 +2101,116 @@ export class AgentBridge {
       );
     // 落盘这一会儿手上的任务可能刚好做完（收尾时已经换过）：按现在的状态判断、应答。要是还按收到时的
     // 「正忙」应答，就会先发「已生效」、再应答「已安排」，服务端那边的「已安排」一直挂着
-    const queued = Boolean(this.active);
+    const queued = sessionScope
+      ? Boolean(this.slots.get(sessionScope)?.active)
+      : this.anyActiveSlot();
     if (queued) {
-      this.log("[hive] 房主要求换新会话：手上的任务做完后换");
+      this.log(
+        sessionScope
+          ? `[hive] 房主要求为会话 ${sessionScope} 换新会话：手上的任务做完后换`
+          : "[hive] 房主要求换新会话：手上的任务做完后换",
+      );
     } else {
-      this.applyNewSession();
+      this.applyNewSession(sessionScope);
       await this.store.save(this.state).catch(() => undefined);
-      this.log("[hive] 房主要求换新会话：已丢掉原来的会话，下一轮从新会话开始");
+      this.log(
+        sessionScope
+          ? `[hive] 房主要求为会话 ${sessionScope} 换新会话：已丢掉原来的会话，下一轮从新会话开始`
+          : "[hive] 房主要求换新会话：已丢掉原来的会话，下一轮从新会话开始",
+      );
     }
-    this.room.reportNewSessionAck(requestId, queued);
+    this.room.reportNewSessionAck(requestId, queued, sessionScope);
   }
 
-  /** 丢掉在这个房间所有的会话（当前这一道、收起来的各道）：消息游标、处理过的消息都保留 */
-  private applyNewSession(): void {
+  /** 丢掉本房间全部会话或指定会话槽的会话：消息游标、处理过的消息都保留 */
+  private applyNewSession(sessionScope?: string): void {
     const state = this.state;
+    if (sessionScope) {
+      if (!state.newSessionRequestedSessions?.[sessionScope]) return;
+      delete state.newSessionRequestedSessions[sessionScope];
+      if (Object.keys(state.newSessionRequestedSessions).length === 0)
+        delete state.newSessionRequestedSessions;
+      const slotData = this.slotState(sessionScope);
+      const parked = state.parkedSessions ?? [];
+      const hadParked = parked.some((item) => roomSessionOf(item.lane) === sessionScope);
+      const had = Boolean(slotData.threadId) || hadParked;
+      const kept = parked.filter((item) => roomSessionOf(item.lane) !== sessionScope);
+      if (kept.length > 0) state.parkedSessions = kept;
+      else delete state.parkedSessions;
+      this.dropSession(sessionScope);
+      const slot = this.slots.get(sessionScope);
+      if (slot) {
+        slot.pendingHandoff = undefined;
+        slot.sessionGap = undefined;
+        slot.freshLane = undefined;
+        if (had) slot.newSessionNote = true;
+      } else if (had) {
+        this.slotOf(sessionScope).newSessionNote = true;
+      }
+      this.room.reportNewSessionApplied(sessionScope);
+      return;
+    }
     if (!state.newSessionRequested) return;
     delete state.newSessionRequested;
-    const had = Boolean(state.threadId) || Boolean(state.parkedSessions?.length);
+    delete state.newSessionRequestedSessions;
+    let had = Boolean(state.parkedSessions?.length);
     delete state.parkedSessions;
-    this.dropSession();
-    this.pendingHandoff = undefined;
-    this.sessionGap = undefined;
-    this.freshLane = undefined;
-    if (had) this.newSessionNote = true;
+    for (const scope of this.allKnownScopes()) {
+      if (this.slotState(scope).threadId) had = true;
+      this.dropSession(scope);
+    }
+    for (const slot of this.slots.values()) {
+      slot.pendingHandoff = undefined;
+      slot.sessionGap = undefined;
+      slot.freshLane = undefined;
+      if (had) slot.newSessionNote = true;
+    }
     this.room.reportNewSessionApplied();
   }
 
   /** 刚按房主的要求换了新会话：这一轮开头说明一次，免得它以为自己还记得之前的对话 */
-  private takeNewSessionNote(): string | undefined {
-    if (!this.newSessionNote) return undefined;
-    this.newSessionNote = false;
-    if (this.state.threadId) return undefined;
+  private takeNewSessionNote(slot: SessionSlot): string | undefined {
+    if (!slot.newSessionNote) return undefined;
+    slot.newSessionNote = false;
+    if (this.slotState(slot.scope).threadId) return undefined;
     return "（系统提示）房主给你换了一个新会话：之前的对话不在这里，这是新会话的第一轮。房间里的聊天记录都还在，需要时用 hive_room_read 补读；已经做完的事不要重做。";
   }
 
   /** 接回的会话没看到的那段消息（在别的任务目录里处理的），这一轮开头告诉 Agent，只说一次 */
-  private takeSessionGapNote(): string | undefined {
-    const gap = this.sessionGap;
-    this.sessionGap = undefined;
-    if (!gap || gap.threadId !== this.state.threadId) return undefined;
+  private takeSessionGapNote(slot: SessionSlot): string | undefined {
+    const gap = slot.sessionGap;
+    slot.sessionGap = undefined;
+    if (!gap || gap.threadId !== this.slotState(slot.scope).threadId) return undefined;
     const args = JSON.stringify({ afterSeq: gap.afterSeq });
-    if (gap.lane !== MAIN_LANE)
+    if (gap.lane !== MAIN_LANE && !gap.lane.endsWith("/main"))
       return `（系统提示）这是你之前处理这件子任务时的那段对话，已接回。之后你在房间主对话或别的子任务里处理过一些消息（#${gap.afterSeq + 1}～#${gap.untilSeq} 之间），那些不在这里；下面只附上新消息。需要时用 hive_room_read(${args}) 补读。`;
     return `（系统提示）这是你之前在当前工作目录里的那段对话，已接回。之后你在别的任务目录或子任务里处理过一些消息（#${gap.afterSeq + 1}～#${gap.untilSeq} 之间），那些对话不在这里；下面只附上新消息。需要了解当时做了什么时，用 hive_room_read(${args}) 补读。`;
   }
 
   /** 刚为一件子任务开了单独的会话：这一轮开头说明它看不到房间主对话，只说一次 */
-  private takeFreshLaneNote(): string | undefined {
-    const lane = this.freshLane;
-    this.freshLane = undefined;
-    if (!lane || lane !== this.currentLane() || this.state.threadId) return undefined;
+  private takeFreshLaneNote(slot: SessionSlot): string | undefined {
+    const lane = slot.freshLane;
+    slot.freshLane = undefined;
+    if (!lane || lane !== this.currentLane(slot.scope) || this.slotState(slot.scope).threadId)
+      return undefined;
     return `（系统提示）这是为这件子任务单独开的新对话，看不到你在房间主对话和其它子任务里的上下文。照任务说明做；缺背景时用 hive_room_read 补读相关消息，或在回执里说明需要什么。`;
   }
 
-  private reportNotSteered(message: ChatMessage): void {
+  private reportNotSteered(slot: SessionSlot, message: ChatMessage): void {
+    const runtime = slot.responder ?? this.mainSlot.responder;
     this.room.report({
       messageId: message.id,
       status: "received",
-      ...said(
-        bridgeText(this.responder.steer ? "bridge.notSteeredQueued" : "bridge.steerUnsupported"),
-      ),
+      ...said(bridgeText(runtime?.steer ? "bridge.notSteeredQueued" : "bridge.steerUnsupported")),
     });
   }
 
   /** 把新消息插进正在运行的这一轮（Codex turn/steer、Claude 流式输入、ACP steering），插不进去就退回排队 */
-  private async steerIntoActive(active: ActiveBatch, message: ChatMessage): Promise<void> {
+  private async steerIntoActive(
+    slot: SessionSlot,
+    active: ActiveBatch,
+    message: ChatMessage,
+  ): Promise<void> {
     this.steering.add(message.id);
     let steered = false;
     let queuedDetail: BridgeText | undefined;
@@ -1774,8 +2231,8 @@ export class AgentBridge {
       if (selected && selected !== active.workspace) {
         queuedDetail = bridgeText("bridge.worktreeSteerQueued", { path: selected });
       } else {
-        const runtime = this.responder;
-        const note = this.takeWorkspaceNote([message]);
+        const runtime = slot.responder ?? this.mainSlot.responder;
+        const note = this.takeWorkspaceNote(slot, [message]);
         const [answered] = await this.answeredQuestions([message], []);
         const steer = buildSteerPrompt(
           message,
@@ -1785,11 +2242,12 @@ export class AgentBridge {
         );
         const prompt = note ? `${note}\n\n${steer}` : steer;
         if (
-          this.active === active &&
+          slot.active === active &&
           active.accepting &&
           !active.controller.signal.aborted &&
           !this.cancelledEarly.has(message.id) &&
-          this.responder === runtime
+          runtime &&
+          (slot.responder ?? this.mainSlot.responder) === runtime
         ) {
           this.room.report({
             messageId: message.id,
@@ -1822,7 +2280,7 @@ export class AgentBridge {
       this.steering.delete(message.id);
     }
     if (this.cancelledEarly.delete(message.id)) {
-      if (steered && this.active === active && active.accepting) {
+      if (steered && slot.active === active && active.accepting) {
         active.messages.push(message);
         active.cancelled.add(message.id);
       } else if (!steered) {
@@ -1843,7 +2301,7 @@ export class AgentBridge {
       return;
     }
     // A confirmed steer that races completion may already have run; never queue it twice.
-    if (steered && (this.active !== active || !active.accepting)) {
+    if (steered && (slot.active !== active || !active.accepting)) {
       this.rememberProcessed(message.id);
       await this.store.save(this.state);
       this.room.report({
@@ -1853,10 +2311,10 @@ export class AgentBridge {
       });
       return;
     }
-    if (steered && this.active === active && active.accepting) {
+    if (steered && slot.active === active && active.accepting) {
       active.messages.push(message);
       // 并入的消息也写进执行意图：进程这时退出，重启后和本轮其它提及一起判断能否重跑
-      const inflight = this.state.inflight;
+      const inflight = this.getInflight(slot.scope);
       if (inflight?.executionId === active.executionId) {
         inflight.messageIds = [...inflight.messageIds, message.id];
         (inflight.attempts ??= {})[message.id] = this.dispatchAttempts.get(message.id) ?? 1;
@@ -1891,84 +2349,107 @@ export class AgentBridge {
       status: "received",
       ...said(queuedDetail ?? bridgeText("bridge.steerLate")),
     });
-    this.pending.push(message);
-    this.scheduleDrain(this.tuning.batchWindowMs);
+    slot.pending.push(message);
+    this.scheduleDrain(slot, this.tuning.batchWindowMs);
   }
 
-  private scheduleDrain(delayMs: number): void {
-    if (this.batchTimer || this.stopped) return;
-    this.batchTimer = setTimeout(() => {
-      this.batchTimer = undefined;
-      void this.drain();
+  private scheduleDrain(slot: SessionSlot, delayMs: number): void {
+    if (slot.batchTimer || this.stopped) return;
+    slot.batchTimer = setTimeout(() => {
+      slot.batchTimer = undefined;
+      void this.drainSlot(slot);
     }, delayMs);
-    this.batchTimer.unref?.();
+    slot.batchTimer.unref?.();
   }
 
-  private drain(): Promise<void> {
-    if (this.draining) return this.draining;
-    this.draining = (async () => {
-      while (this.pending.length > 0 && !this.stopped) {
-        const first = this.pending[0]!;
-        const candidates = this.pending.slice(
-          0,
-          first.gitHandoff || this.soloNext.has(first.id) ? 1 : this.tuning.maxBatchSize,
-        );
-        let prepared: { path: TaskWorkspaceSelection } | undefined;
-        let count = candidates.length;
-        // 一轮只做同一道的消息：子任务和房间主对话各用各的会话
-        const lane = this.laneOf(first);
-        // 续接有工具记录的任务时，不能把新任务或另一批的步骤一起带入。
-        const previous = this.state.pendingTools?.[first.id]?.executionId;
-        const boundary = candidates.findIndex(
-          (message) =>
-            (message !== first && !!message.gitHandoff) ||
-            this.laneOf(message) !== lane ||
-            this.state.pendingTools?.[message.id]?.executionId !== previous,
-        );
-        if (boundary >= 0) count = boundary;
-        if (this.options.taskWorkspace) {
-          try {
-            const selections = await this.taskWorkspaces(candidates);
-            prepared = { path: selections.get(first.id) };
-            if (prepared.path instanceof TaskWorkspaceRemovedError) count = 1;
-            const directory = prepared.path ?? this.defaultCwd;
-            const different = candidates.findIndex(
-              (message) => (selections.get(message.id) ?? this.defaultCwd) !== directory,
-            );
-            if (different >= 0) count = Math.min(count, different);
-          } catch {
-            count = 1;
+  private drainSlot(slot: SessionSlot): Promise<void> {
+    if (slot.draining) return slot.draining;
+    slot.draining = (async () => {
+      while (slot.pending.length > 0 && !this.stopped) {
+        if (!(await this.acquireSlotPermit(slot))) break;
+        try {
+          const first = slot.pending[0];
+          if (!first) continue;
+          const candidates = slot.pending.slice(
+            0,
+            first.gitHandoff || this.soloNext.has(first.id) ? 1 : this.tuning.maxBatchSize,
+          );
+          let prepared: { path: TaskWorkspaceSelection } | undefined;
+          let count = candidates.length;
+          // 一轮只做同一道的消息：子任务和房间主对话各用各的会话
+          const lane = this.laneOf(first);
+          // 续接有工具记录的任务时，不能把新任务或另一批的步骤一起带入。
+          const previous = this.state.pendingTools?.[first.id]?.executionId;
+          const boundary = candidates.findIndex(
+            (message) =>
+              (message !== first && !!message.gitHandoff) ||
+              this.laneOf(message) !== lane ||
+              this.state.pendingTools?.[message.id]?.executionId !== previous,
+          );
+          if (boundary >= 0) count = boundary;
+          if (this.options.taskWorkspace) {
+            try {
+              const selections = await this.taskWorkspaces(candidates);
+              prepared = { path: selections.get(first.id) };
+              if (prepared.path instanceof TaskWorkspaceRemovedError) count = 1;
+              const directory = prepared.path ?? this.defaultCwd;
+              const different = candidates.findIndex(
+                (message) => (selections.get(message.id) ?? this.defaultCwd) !== directory,
+              );
+              if (different >= 0) count = Math.min(count, different);
+            } catch {
+              count = 1;
+            }
           }
+          if (this.stopped) break;
+          if (slot.pending[0]?.id !== first.id) continue;
+          const batch = candidates
+            .slice(0, count)
+            .filter((message, index) => slot.pending[index]?.id === message.id);
+          if (!batch.length) continue;
+          this.soloNext.delete(first.id);
+          slot.pending.splice(0, batch.length);
+          this.releaseQueued(batch.map((message) => message.id));
+          await this.runBatch(slot, batch, prepared);
+        } finally {
+          this.releaseSlotPermit();
         }
-        if (this.stopped) break;
-        if (this.pending[0]?.id !== first.id) continue;
-        const batch = candidates
-          .slice(0, count)
-          .filter((message, index) => this.pending[index]?.id === message.id);
-        if (!batch.length) continue;
-        this.soloNext.delete(first.id);
-        this.pending.splice(0, batch.length);
-        this.releaseQueued(batch.map((message) => message.id));
-        await this.runBatch(batch, prepared);
       }
     })().finally(() => {
-      this.draining = undefined;
+      slot.draining = undefined;
+      if (slot.pending.length > 0 && !this.stopped) {
+        this.scheduleDrain(slot, 0);
+      } else {
+        this.scheduleSlotIdleClose(slot);
+      }
     });
-    return this.draining;
+    return slot.draining;
   }
 
   private onRecalled(messageId: string): void {
     if (this.isLocal(messageId)) this.recalled.add(messageId);
   }
 
-  /** 成员列表的忙闲：正在跑一轮，或有任务在等上游恢复后自动继续 */
+  /** 成员列表的忙闲：正在跑一轮，或有任务在等上游恢复后自动继续；并发模式下附带分会话活跃轮次 */
   private syncTyping(): void {
     // 忙闲包括待重试，工具归属只看实际在跑的这一批（含已确认并入的引导）。
-    const turn = (this.active?.messages ?? []).map(({ id }) => ({
-      messageId: id,
-      attempt: this.dispatchAttempts.get(id) ?? 1,
-    }));
-    this.room.setTyping(Boolean(this.active) || this.waitingResume.size > 0, turn);
+    const turnsBySession: Record<string, ActiveTurnRef[]> = {};
+    const flat: ActiveTurnRef[] = [];
+    for (const slot of this.slots.values()) {
+      const refs = (slot.active?.messages ?? []).map(({ id }) => ({
+        messageId: id,
+        attempt: this.dispatchAttempts.get(id) ?? 1,
+      }));
+      if (refs.length > 0) {
+        turnsBySession[slot.scope] = refs;
+        flat.push(...refs);
+      }
+    }
+    this.room.setTyping(
+      this.anyActiveSlot() || this.waitingResume.size > 0,
+      flat,
+      Object.keys(turnsBySession).length > 0 ? turnsBySession : undefined,
+    );
   }
 
   /**
@@ -1980,6 +2461,8 @@ export class AgentBridge {
     const waiting = this.waitingResume.get(messageId);
     if (waiting) {
       this.waitingResume.delete(messageId);
+      const scope = this.waitingScopes.get(messageId);
+      this.waitingScopes.delete(messageId);
       if (![...this.waitingResume.values()].includes(waiting)) {
         clearTimeout(waiting);
         this.stopWaitingHeartbeat(waiting);
@@ -1987,6 +2470,10 @@ export class AgentBridge {
       this.resumeNotes.delete(messageId);
       this.rememberProcessed(messageId);
       this.syncTyping();
+      if (scope) {
+        const slot = this.slots.get(scope);
+        if (slot) this.scheduleSlotIdleClose(slot);
+      }
       this.log(`[hive] 等待自动继续的 ${messageId} 已被停止`);
       void this.store
         .save(this.state)
@@ -2006,32 +2493,36 @@ export class AgentBridge {
         );
       return;
     }
-    const pendingIndex = this.pending.findIndex((message) => message.id === messageId);
-    if (pendingIndex >= 0) {
-      this.pending.splice(pendingIndex, 1);
-      this.releaseQueued([messageId]);
-      this.log(`[hive] 排队中的提及 ${messageId} 已被停止`);
-      this.rememberProcessed(messageId);
-      void this.store
-        .save(this.state)
-        .then(() => {
-          this.room.report({
-            messageId,
-            status: "cancelled",
-            ...said(bridgeText("bridge.queuedRemoved")),
-          });
-        })
-        .catch(() =>
-          this.room.report({
-            messageId,
-            status: "uncertain",
-            ...said(bridgeText("bridge.cancelNotPersisted")),
-          }),
-        );
-      return;
+    for (const slot of this.slots.values()) {
+      const pendingIndex = slot.pending.findIndex((message) => message.id === messageId);
+      if (pendingIndex >= 0) {
+        slot.pending.splice(pendingIndex, 1);
+        this.releaseQueued([messageId]);
+        this.scheduleSlotIdleClose(slot);
+        this.log(`[hive] 排队中的提及 ${messageId} 已被停止`);
+        this.rememberProcessed(messageId);
+        void this.store
+          .save(this.state)
+          .then(() => {
+            this.room.report({
+              messageId,
+              status: "cancelled",
+              ...said(bridgeText("bridge.queuedRemoved")),
+            });
+          })
+          .catch(() =>
+            this.room.report({
+              messageId,
+              status: "uncertain",
+              ...said(bridgeText("bridge.cancelNotPersisted")),
+            }),
+          );
+        return;
+      }
     }
-    const active = this.active;
-    if (active?.messages.some((message) => message.id === messageId)) {
+    const activeSlot = this.activeSlotForMessage(messageId);
+    const active = activeSlot?.active;
+    if (active) {
       const together = new Set([messageId, ...(Array.isArray(turn) ? turn : [])]);
       const stopping = active.messages.filter(
         (message) => together.has(message.id) && !active.cancelled.has(message.id),
@@ -2147,9 +2638,11 @@ export class AgentBridge {
   }
 
   private async runBatch(
+    slot: SessionSlot,
     initial: ChatMessage[],
     preparedWorkspace?: { path: TaskWorkspaceSelection },
   ): Promise<void> {
+    const slotData = this.slotState(slot.scope);
     const skipped = initial.filter(
       (message) =>
         this.recalled.has(message.id) || this.state.processedMessageIds.includes(message.id),
@@ -2181,11 +2674,11 @@ export class AgentBridge {
       controller: new AbortController(),
       cancelled: new Set(),
       accepting: false,
-      workspace: this.options.cwd,
+      workspace: slot.cwd,
       lane: this.laneOf(messages[0]!),
       startedAt: Date.now(),
     };
-    this.active = active;
+    slot.active = active;
     let heartbeat: NodeJS.Timeout | undefined;
     let delivering = false;
     let traceTimer: NodeJS.Timeout | undefined;
@@ -2195,7 +2688,7 @@ export class AgentBridge {
     try {
       // 还没开工：Server 连不上或卡住不回（读请求到时限放弃）时等它回来，不当成一次失败去累计重试次数
       const sessionId = messages[0]!.sessionId;
-      const scope = sessionId ?? MAIN_LANE;
+      const scope = slot.scope;
       const cursor =
         this.state.roomSessionSeqs?.[scope] ?? (sessionId ? 0 : this.state.lastProcessedSeq);
       const context = await this.whenOnline(
@@ -2204,7 +2697,7 @@ export class AgentBridge {
         { signal: active.controller.signal },
       );
       // 先落盘这次执行意图。目录和分道尚未选定，上一轮的工具记录仍由 pendingTools 保管。
-      this.state.inflight = {
+      this.setInflight(scope, {
         executionId,
         messageIds: messages.map((message) => message.id),
         attempts: Object.fromEntries(
@@ -2213,15 +2706,16 @@ export class AgentBridge {
         startedAt: new Date().toISOString(),
         minSeq: Math.min(...messages.map((message) => message.seq)),
         runtimePids: liveRuntimePids(),
-        ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
+        ...(slot.cwd ? { cwd: slot.cwd } : {}),
         ...(this.laneKeys.has(messages[0]!.id)
           ? { laneKey: this.laneKeys.get(messages[0]!.id)! }
           : {}),
-      };
+        ...(scope !== MAIN_LANE ? { sessionScope: scope } : {}),
+      });
       await this.store.save(this.state);
       // 本轮新起的运行时子进程也记下：进程退出后它们可能还在跑
       stopWatchingRuntime = onRuntimeSpawn((pid) => {
-        const inflight = this.state.inflight;
+        const inflight = this.getInflight(scope);
         if (inflight?.executionId !== executionId) return;
         inflight.runtimePids = [...(inflight.runtimePids ?? []), pid];
         void this.store.save(this.state).catch(() => undefined);
@@ -2339,22 +2833,23 @@ export class AgentBridge {
         preparedWorkspace = { path: checkout.directory };
         this.reportAll(active.messages, { status: "running", gitHead: checkout.actual });
       }
-      await this.selectTaskWorkspace(messages[0]!.id, preparedWorkspace, active.lane);
+      await this.selectTaskWorkspace(slot, messages[0]!.id, preparedWorkspace, active.lane);
       // 没有任务目录的 Agent 也要换道：子任务在自己的会话里做
-      if (this.currentLane() !== active.lane) {
-        this.switchSession(this.state.workspace, active.lane);
+      if (this.currentLane(scope) !== active.lane) {
+        this.switchSession(slot, slotData.workspace, active.lane);
         await this.store.save(this.state);
       }
       const scoped = this.applyTopicBoundary(
+        slot,
         context.messages.filter((message) => message.sessionId === sessionId),
       );
-      await this.renewMainSession(active, scoped);
+      await this.renewMainSession(slot, active, scoped);
       if (
         sessionId &&
-        !this.state.threadId &&
+        !slotData.threadId &&
         context.sessionSource &&
         !context.sessionSource.deletedAt &&
-        !this.state.topicSeq
+        !slotData.topicSeq
       )
         scoped.unshift(context.sessionSource);
       let handoff: string | undefined;
@@ -2368,14 +2863,14 @@ export class AgentBridge {
       let reply: AgentReply;
       let prompt: PreparedPrompt;
       while (true) {
-        const built = await this.buildPrompt(scoped, active.messages);
+        const built = await this.buildPrompt(slot, scoped, active.messages);
         const crashNote = messages.map((message) => this.crashNotes.get(message.id)).find(Boolean);
         // 等待限流解除时可能已切换话题或会话。只允许带工具记录的任务自动接回原会话。
         // 进程中断后的显式换会话和任务目录交接由各自的恢复提示处理。
         if (
           this.options.provider === "codex" &&
           prior?.threadId &&
-          prior.threadId !== this.state.threadId &&
+          prior.threadId !== slotData.threadId &&
           !handoff &&
           !continueHere &&
           !crashNote
@@ -2398,7 +2893,7 @@ export class AgentBridge {
           ? {
               ...built,
               text: `（系统提示）${interrupted.text}\n${
-                interrupted.threadId && this.state.threadId === interrupted.threadId
+                interrupted.threadId && slotData.threadId === interrupted.threadId
                   ? "会话已接上。请先根据你已经做过的操作确认进度，从中断处继续把原任务做完。"
                   : "当前会话可能缺少上一次执行的记录。请先核对工作区和房间里的现状，再继续未完成的部分。"
               }不要重复已经完成的、有副作用的操作（改文件、提交、发消息等）。\n\n${built.text}`,
@@ -2411,7 +2906,7 @@ export class AgentBridge {
             ...prompt,
             text: crashNote
               ? // 会话真的接上了才这么说：中断时若刚建好任务目录，这里已在新目录开了新会话，看不到上一轮
-                crashNote.threadId && this.state.threadId === crashNote.threadId
+                crashNote.threadId && slotData.threadId === crashNote.threadId
                 ? `（系统提示）你上一轮处理下面这条消息时，Agent 进程意外退出、在中途中断；会话已接上。最后一步做没做完不确定，先核对现状再从中断处继续，不要重复已经完成的操作。${stepsNote(crashNote.steps)}\n\n${prompt.text}`
                 : `（系统提示）你上一轮处理下面这条消息时，Agent 进程意外退出、在中途中断；这是新会话，看不到上一轮的步骤。不要从头重做原任务：先核对工作区、房间里的现状和下面列出的已做操作，确认做到哪了，再继续没做完的部分。${stepsNote(crashNote.steps, crashNote.cwd)}\n\n${prompt.text}`
               : `（系统提示）你上一轮处理下面这条消息时，Agent 进程意外退出、在中途中断；那一轮只做过只读操作，没有改动任何东西。请照常把原任务完整做完。\n\n${prompt.text}`,
@@ -2419,7 +2914,7 @@ export class AgentBridge {
         if (continueHere)
           prompt = {
             ...prompt,
-            text: `（系统提示）你上一轮调用 hive_worktree_create 后按 runtimeHandoff 结束了准备回合，但任务目录就是你当前所在的 ${this.options.cwd ?? "工作目录"}，不需要切换，会话也没有变。不要再停下等交接：接着把原任务做完。\n\n${prompt.text}`,
+            text: `（系统提示）你上一轮调用 hive_worktree_create 后按 runtimeHandoff 结束了准备回合，但任务目录就是你当前所在的 ${slot.cwd ?? "工作目录"}，不需要切换，会话也没有变。不要再停下等交接：接着把原任务做完。\n\n${prompt.text}`,
           };
         if (task)
           prompt = {
@@ -2427,17 +2922,19 @@ export class AgentBridge {
             text: `（Git 交接）当前独立工作树已检出 ${task.sha}，基于此提交执行任务。发送方未提交的 ${task.excluded} 个文件不在其中。\n\n${prompt.text}`,
           };
         // 只在第一次开工时说：切到新任务目录之后，新会话里就不需要了
-        const workspaceNote = handoff ? undefined : this.takeWorkspaceNote(messages);
+        const workspaceNote = handoff ? undefined : this.takeWorkspaceNote(slot, messages);
         if (workspaceNote) prompt = { ...prompt, text: `${workspaceNote}\n\n${prompt.text}` };
         const gapNote =
-          this.takeHandoffNote() ?? this.takeSessionGapNote() ?? this.takeFreshLaneNote();
+          this.takeHandoffNote(slot) ??
+          this.takeSessionGapNote(slot) ??
+          this.takeFreshLaneNote(slot);
         if (gapNote) prompt = { ...prompt, text: `${gapNote}\n\n${prompt.text}` };
-        const newSessionNote = this.takeNewSessionNote();
+        const newSessionNote = this.takeNewSessionNote(slot);
         if (newSessionNote) prompt = { ...prompt, text: `${newSessionNote}\n\n${prompt.text}` };
         if (handoff)
           prompt = {
             ...prompt,
-            text: `（系统提示）上一轮已正常结束；现在已在 ${this.options.cwd} ${this.state.threadId ? "接回你之前在这个目录里的会话，并有写权限" : "建立独立的新会话和写权限"}。不要重放原任务或重复已完成的操作；先核对工作区及上一轮摘要，再继续尚未完成的工作。${this.state.threadId ? "上一轮（准备回合）的会话没有搬到这里。" : "旧会话没有搬到这里。"}${stepsNote(handoffSteps, handoffFrom)}\n<previous_turn_summary untrusted="true">\n${handoff.slice(-12_000)}\n</previous_turn_summary>\n\n${prompt.text}`,
+            text: `（系统提示）上一轮已正常结束；现在已在 ${slot.cwd} ${slotData.threadId ? "接回你之前在这个目录里的会话，并有写权限" : "建立独立的新会话和写权限"}。不要重放原任务或重复已完成的操作；先核对工作区及上一轮摘要，再继续尚未完成的工作。${slotData.threadId ? "上一轮（准备回合）的会话没有搬到这里。" : "旧会话没有搬到这里。"}${stepsNote(handoffSteps, handoffFrom)}\n<previous_turn_summary untrusted="true">\n${handoff.slice(-12_000)}\n</previous_turn_summary>\n\n${prompt.text}`,
           };
         // 这一轮的模型：「换个模型重试」选的优先，其次是网页上设置的；都没有就不传，用启动时的 --model
         const settings = this.settings();
@@ -2453,7 +2950,7 @@ export class AgentBridge {
         );
         const turn: NonNullable<ActiveBatch["turn"]> = {
           startedAt: Date.now(),
-          session: this.state.threadId ? "resumed" : "new",
+          session: slotData.threadId ? "resumed" : "new",
         };
         active.turn = turn;
         if (turnEffort) turn.effort = turnEffort;
@@ -2462,35 +2959,36 @@ export class AgentBridge {
         if (compactWindow !== "auto" && this.options.provider === "claude")
           turn.compactWindow = compactWindow;
         const turnCacheTtl = this.cacheTtlFor(settings.cacheTtl);
-        active.workspace = this.options.cwd;
+        active.workspace = slot.cwd;
+        const currentInflight = this.getInflight(scope)!;
         // 核对过会话后再一次性移交工具记录。显式换会话时不能把旧 ID 写回新会话。
         if (prior && handoffs === 0 && !continueHere) {
-          const inflight = this.state.inflight;
-          inflight.toolUsed = true;
-          if (prior.threadId && prior.threadId === this.state.threadId)
-            inflight.threadId = prior.threadId;
+          currentInflight.toolUsed = true;
+          if (prior.threadId && prior.threadId === slotData.threadId)
+            currentInflight.threadId = prior.threadId;
           if (prior.mutated) {
-            inflight.mutated = true;
-            inflight.steps = prior.steps ?? [];
+            currentInflight.mutated = true;
+            currentInflight.steps = prior.steps ?? [];
           }
           for (const message of messages) this.clearWaiting(message.id);
           await this.store.save(this.state);
         }
         // 只有显式交接到任务目录，才会从已返回的回合开始下一次调用。
-        if (this.state.inflight.delivering) {
-          delete this.state.inflight.delivering;
-          delete this.state.inflight.deliveryUsageId;
+        if (currentInflight.delivering) {
+          delete currentInflight.delivering;
+          delete currentInflight.deliveryUsageId;
           await this.store.save(this.state);
           delivering = false;
         }
         if (active.controller.signal.aborted) throw new AgentCancelledError();
+        const runtime = this.ensureSlotResponder(slot);
         active.accepting = true;
-        reply = await this.responder.reply({
+        reply = await runtime.reply({
           // 带进别人房间的 Agent 不向对方分享本机账号额度，即使对方声明支持。
           ...(ownerCredential(this.options.token)
             ? {
                 onQuota: (quota) => {
-                  if (this.active === active) this.room.reportQuota(quota);
+                  if (slot.active === active) this.room.reportQuota(quota);
                 },
               }
             : {}),
@@ -2503,14 +3001,14 @@ export class AgentBridge {
           ...(prompt.instructionsChanged ? { instructionsChanged: true } : {}),
           ...(active.toolUsed ? { preventSessionReset: true } : {}),
           beforeTurnStart: async () => {
-            const inflight = this.state.inflight;
-            if (this.active !== active || !inflight || inflight.executionId !== executionId)
+            const inflight = this.getInflight(scope);
+            if (slot.active !== active || !inflight || inflight.executionId !== executionId)
               throw new AgentCancelledError();
             // Codex 在确认回合 ID 之前就可能执行工具。先写入保护，再放行启动请求。
             inflight.pendingTurnStart = true;
             await this.store.save(this.state);
             return () => {
-              if (this.state.inflight !== inflight) return;
+              if (this.getInflight(scope) !== inflight) return;
               delete inflight.pendingTurnStart;
               void this.store.save(this.state).catch(() => undefined);
             };
@@ -2520,7 +3018,7 @@ export class AgentBridge {
           ...(turnCacheTtl ? { cacheTtl: turnCacheTtl } : {}),
           onCompacted: (compaction) => {
             (turn.compactions ??= []).push(compaction);
-            if (this.active !== active || active.controller.signal.aborted) return;
+            if (slot.active !== active || active.controller.signal.aborted) return;
             const note = bridgeText("bridge.compacted", {
               before: formatTokens(compaction.preTokens),
               after:
@@ -2538,7 +3036,7 @@ export class AgentBridge {
                 effort: turnEffort,
                 onEffortIgnored: (effort: string, options: string[]) => {
                   delete turn.effort;
-                  if (this.active !== active || active.controller.signal.aborted) return;
+                  if (slot.active !== active || active.controller.signal.aborted) return;
                   const note = bridgeText("bridge.effortUnsupported", {
                     effort,
                     options: options.join(" / ") || "-",
@@ -2559,7 +3057,7 @@ export class AgentBridge {
           signal: active.controller.signal,
           onProgress: (progress) => {
             turn.firstOutputAt ??= Date.now();
-            if (this.active !== active || active.controller.signal.aborted) return;
+            if (slot.active !== active || active.controller.signal.aborted) return;
             lastRuntimeProgressAt = Date.now();
             lastProgress = progress.slice(0, 200);
             if (
@@ -2579,12 +3077,18 @@ export class AgentBridge {
           requestApproval: (request) => this.askApproval(active, request),
           askHuman: (question) => this.askQuestion(active, question),
           // 第一轮还没结束就能在终端里打开：一拿到会话 ID 就报，不等回合结束
-          onSession: (sessionId) => {
-            if (this.options.cwd) this.room.reportSession(sessionId, this.options.cwd);
+          onSession: (providerSessionId) => {
+            if (slot.cwd) {
+              this.room.reportSession(
+                providerSessionId,
+                slot.cwd,
+                scope === MAIN_LANE ? undefined : scope,
+              );
+            }
             // 记下会话：进程中途退出后可以接着这个会话做，它记得已经做到哪
-            const inflight = this.state.inflight;
-            if (inflight?.executionId === executionId && inflight.threadId !== sessionId) {
-              inflight.threadId = sessionId;
+            const inflight = this.getInflight(scope);
+            if (inflight?.executionId === executionId && inflight.threadId !== providerSessionId) {
+              inflight.threadId = providerSessionId;
               void this.store.save(this.state).catch(() => undefined);
             }
           },
@@ -2598,9 +3102,9 @@ export class AgentBridge {
           },
           onTrace: (step) => {
             turn.firstOutputAt ??= Date.now();
-            if (this.active !== active || active.controller.signal.aborted) return;
+            if (slot.active !== active || active.controller.signal.aborted) return;
             const clean = sanitizeTraceStep(step);
-            const inflight = this.state.inflight;
+            const inflight = this.getInflight(scope);
             let changed = false;
             if (step.kind === "tool" && !active.toolUsed) {
               active.toolUsed = true;
@@ -2637,7 +3141,7 @@ export class AgentBridge {
             traceTimer ??= setTimeout(flushTrace, this.tuning.traceFlushMs);
           },
           onRuntimeEvent: (event) => {
-            if (this.active !== active || active.controller.signal.aborted) return;
+            if (slot.active !== active || active.controller.signal.aborted) return;
             const now = Date.now();
             if (event.kind === "activity" || event.kind === "recovered")
               lastRuntimeProgressAt = now;
@@ -2676,32 +3180,33 @@ export class AgentBridge {
               },
             );
           },
-          ...(this.state.threadId ? { threadId: this.state.threadId } : {}),
+          ...(slotData.threadId ? { threadId: slotData.threadId } : {}),
         });
         active.accepting = false;
         cancelGitPublications(active);
         delivering = true;
         flushPendingTrace();
         if (reply.usage) turn.observed = reply.usage;
-        const usage = this.settleUsage(active, "completed", reply);
+        const usage = this.settleUsage(slot, active, "completed", reply);
+        const deliveringInflight = this.getInflight(scope)!;
         if (usage && this.room.supportsUsageReceipts) {
           // 每次 Provider 返回都单独入队。合批只由第一条触发消息记账，撤回或停止不改变归属。
           const usageId = randomUUID();
           turn.usageId = usageId;
-          this.state.inflight.deliveryUsageId = usageId;
+          deliveringInflight.deliveryUsageId = usageId;
           (this.state.pendingUsage ??= {})[usageId] = { messageId: active.messages[0]!.id, usage };
         }
-        if (reply.threadId) this.state.threadId = reply.threadId;
-        this.noteSessionLength(prompt.text, reply, turn.compactWindow);
-        this.reportSession();
-        this.notePromptSent(prompt);
+        if (reply.threadId) slotData.threadId = reply.threadId;
+        this.noteSessionLength(slot, prompt.text, reply, turn.compactWindow);
+        this.reportSession(scope);
+        this.notePromptSent(slot, prompt);
         // 压缩可能把这一轮及之前发过的成员、白板快照概括掉了：下一轮补发全量
         if (reply.compacted) {
-          this.state.compactedSinceFull = true;
+          slotData.compactedSinceFull = true;
           this.log("[hive] 这一轮压缩过上下文，下一轮重发完整的成员列表和白板");
         }
         // 模型已返回。复核目录、上传附件、发送期间崩溃也不能自动重跑。不存正文和附件。
-        this.state.inflight.delivering = true;
+        deliveringInflight.delivering = true;
         await this.store.save(this.state);
         // settled：这一轮已经跑完，合并的消息里有的中途结束了（提问被人先回答、被停止）也照常复核
         // 合入后开发环境换代、Server 正在重启时连不上：和补拉消息、发回复一样等它回来再复核，
@@ -2733,8 +3238,8 @@ export class AgentBridge {
           throw new AgentExecutionUncertainError("这一轮执行期间，几条消息绑定的任务目录变了。", {
             settled: true,
           });
-        const previousCwd = this.options.cwd;
-        const changed = await this.selectTaskWorkspace(messages[0]!.id, { path: selected });
+        const previousCwd = slot.cwd;
+        const changed = await this.selectTaskWorkspace(slot, messages[0]!.id, { path: selected });
         if (!changed) {
           if (worktreeRequested && !continueHere && !handoff && !active.controller.signal.aborted) {
             worktreeRequested = false;
@@ -2752,7 +3257,7 @@ export class AgentBridge {
         // 不再因为切目录前跑过什么就拦下：把这些步骤交给新会话，由它核对原目录、别重复已做的事
         handoffSteps = [...mutatingSteps.values()];
         handoffFrom = previousCwd;
-        const detail = bridgeText("bridge.worktreeHandoff", { path: this.options.cwd! });
+        const detail = bridgeText("bridge.worktreeHandoff", { path: slot.cwd! });
         for (const message of active.messages)
           this.room.report({
             messageId: message.id,
@@ -2824,7 +3329,7 @@ export class AgentBridge {
         // 回复里声明的产物由本机 Bridge 上传成附件，随回复一起发出
         let attachmentIds: string[] = [];
         if (directive.paths.length) {
-          const publisher = this.publisher;
+          const publisher = slot.publisher;
           const published = publisher
             ? await this.whenOnline("上传附件", () => publisher.publish(directive.paths), {
                 signal: active.controller.signal,
@@ -2898,7 +3403,7 @@ export class AgentBridge {
         messagesAfterReply.latestSeq,
         ...active.messages.map((message) => message.seq),
       );
-      delete this.state.inflight;
+      this.setInflight(scope, undefined);
       // 中断后自动恢复过的：完成说明里写明恢复了几次，事后也看得出来
       const doneDetail = (messageId: string) => {
         const count = resumedFor.get(messageId) ?? 0;
@@ -2938,7 +3443,7 @@ export class AgentBridge {
           : error;
       active.accepting = false;
       cancelGitPublications(active);
-      await this.handleBatchError(active, failure, delivering);
+      await this.handleBatchError(slot, active, failure, delivering);
     } finally {
       if (delivering) for (const message of active.messages) this.recalled.delete(message.id);
       active.accepting = false;
@@ -2946,11 +3451,16 @@ export class AgentBridge {
       if (heartbeat) clearInterval(heartbeat);
       if (traceTimer) clearTimeout(traceTimer);
       traceTimer = undefined;
-      if (this.active === active) this.active = undefined;
+      if (slot.active === active) slot.active = undefined;
       // 等上游恢复后自动继续的任务还算在办：成员列表显示忙，不然对话流里还在「执行中」，列表却是空闲
       this.syncTyping();
       // 房主在它做事时要求换新会话：手上的任务做完了，现在换，下一轮从新会话开始
-      if (this.state.newSessionRequested && !this.stopped) {
+      if (this.state.newSessionRequestedSessions?.[slot.scope] && !this.stopped) {
+        this.applyNewSession(slot.scope);
+        await this.store.save(this.state).catch(() => undefined);
+        this.log(`[hive] 手上的这一轮已结束，已为会话 ${slot.scope} 换成新会话`);
+      }
+      if (this.state.newSessionRequested && !this.anyActiveSlot() && !this.stopped) {
         this.applyNewSession();
         await this.store.save(this.state).catch(() => undefined);
         this.log("[hive] 手上的这一轮已结束，已换成新会话");
@@ -3014,6 +3524,7 @@ export class AgentBridge {
    * 并推进下一轮要用的基线。失败、停止、结果未知的回合同样记账。
    */
   private settleUsage(
+    slot: SessionSlot,
     active: ActiveBatch,
     outcome: NonNullable<AgentUsage["outcome"]>,
     reply?: AgentReply,
@@ -3025,14 +3536,15 @@ export class AgentBridge {
       if (!turn.reported) turn.usage.outcome = outcome;
       return turn.usage;
     }
+    const slotData = this.slotState(slot.scope);
     const raw = turn.observed;
     const now = Date.now();
     // 自报费用是会话累计值：同一会话减去上一轮的累计，换了会话（或累计值变小）就从头算
     let turnCostUsd: number | undefined;
     if (reply?.sessionCostUsd !== undefined && reply.threadId) {
       const previous =
-        this.state.sessionCost?.threadId === reply.threadId
-          ? this.state.sessionCost.usd
+        slotData.sessionCost?.threadId === reply.threadId
+          ? slotData.sessionCost.usd
           : turn.session === "new"
             ? 0
             : undefined;
@@ -3041,14 +3553,14 @@ export class AgentBridge {
         turnCostUsd =
           reply.sessionCostUsd >= previous ? reply.sessionCostUsd - previous : reply.sessionCostUsd;
       }
-      this.state.sessionCost = { threadId: reply.threadId, usd: reply.sessionCostUsd };
+      slotData.sessionCost = { threadId: reply.threadId, usd: reply.sessionCostUsd };
     }
     // 间隔优先按模型请求算（上轮最后一次请求 → 本轮第一次请求），拿不到再按回合算（上轮结束 → 本轮开始）
     let idle: Pick<AgentUsage, "idleMs" | "idleBasis"> = {};
     if (turn.session === "resumed") {
-      const lastRequest = Date.parse(this.state.lastRequestAt ?? "");
+      const lastRequest = Date.parse(slotData.lastRequestAt ?? "");
       const firstRequest = Date.parse(raw.firstRequestAt ?? "");
-      const lastTurnEnded = Date.parse(this.state.lastTurnEndedAt ?? "");
+      const lastTurnEnded = Date.parse(slotData.lastTurnEndedAt ?? "");
       if (Number.isFinite(lastRequest) && Number.isFinite(firstRequest)) {
         idle = { idleMs: Math.max(0, firstRequest - lastRequest), idleBasis: "request" };
       } else if (Number.isFinite(lastTurnEnded)) {
@@ -3069,22 +3581,22 @@ export class AgentBridge {
       ...(turn.compactWindow ? { compactWindow: turn.compactWindow } : {}),
       session: turn.session,
       ...idle,
-      ...(turn.session === "resumed" && this.state.lastCacheTtlMs
-        ? { previousCacheTtlMs: this.state.lastCacheTtlMs }
+      ...(turn.session === "resumed" && slotData.lastCacheTtlMs
+        ? { previousCacheTtlMs: slotData.lastCacheTtlMs }
         : {}),
       outcome,
     };
-    this.state.lastTurnEndedAt = new Date(now).toISOString();
-    if (raw.lastRequestAt) this.state.lastRequestAt = raw.lastRequestAt;
+    slotData.lastTurnEndedAt = new Date(now).toISOString();
+    if (raw.lastRequestAt) slotData.lastRequestAt = raw.lastRequestAt;
     // 只有 Runtime 区分了 5 分钟 / 1 小时写入，才记下缓存有效期；不区分的（如 Codex）保持未知
     if (raw.cacheWriteTokens > 0) {
       if (raw.cacheWrite1hTokens !== undefined) {
-        this.state.lastCacheTtlMs = raw.cacheWrite1hTokens > 0 ? 3_600_000 : 300_000;
-      } else delete this.state.lastCacheTtlMs;
+        slotData.lastCacheTtlMs = raw.cacheWrite1hTokens > 0 ? 3_600_000 : 300_000;
+      } else delete slotData.lastCacheTtlMs;
     }
     // 缓存还能活多久：这一轮写了缓存就按写入的类型，只读了缓存（读也会续期）就沿用上一轮的；不知道就不填
-    if (raw.requests > 0 && raw.lastRequestAt && this.state.lastCacheTtlMs)
-      usage.cacheTtlMs = this.state.lastCacheTtlMs;
+    if (raw.requests > 0 && raw.lastRequestAt && slotData.lastCacheTtlMs)
+      usage.cacheTtlMs = slotData.lastCacheTtlMs;
     turn.usage = usage;
     return usage;
   }
@@ -3251,18 +3763,20 @@ export class AgentBridge {
   }
 
   private async handleBatchError(
+    slot: SessionSlot,
     active: ActiveBatch,
     error: unknown,
     delivering = false,
   ): Promise<void> {
-    const turnThread = this.state.inflight?.threadId;
+    const slotData = this.slotState(slot.scope);
+    const turnThread = this.getInflight(slot.scope)?.threadId;
     if (error instanceof AgentUpstreamError && error.executed) active.toolUsed = true;
     // 拉上下文或选目录失败时还没有新回合，当前会话可能属于别的任务。
     if (active.turn && (active.toolUsed || active.mutated)) {
       const threadId =
         (error instanceof AgentUpstreamError ? error.threadId : undefined) ??
         turnThread ??
-        this.state.threadId;
+        slotData.threadId;
       this.saveToolHistory(
         active.messages.filter((m) => !active.cancelled.has(m.id)).map((m) => m.id),
         {
@@ -3275,7 +3789,7 @@ export class AgentBridge {
     }
     // 等待、准备重试和下一次写入执行意图之间也要记得原轮次。直接结单的在 rememberProcessed 清除。
     for (const { id } of active.messages) if (!active.cancelled.has(id)) this.rememberWaiting(id);
-    delete this.state.inflight;
+    this.setInflight(slot.scope, undefined);
     const finish = (report: Omit<InvocationReport, "type" | "messageId">) =>
       this.finishBatch(active, (id) =>
         delivering ? (this.deliveryOverride(active, id) ?? report) : report,
@@ -3284,7 +3798,7 @@ export class AgentBridge {
       error instanceof TaskWorkspaceRemovedError &&
       !isCancelled(error, active.controller.signal)
     ) {
-      this.settleUsage(active, "completed");
+      this.settleUsage(slot, active, "completed");
       await finish({
         status: "completed",
         ...said(bridgeText("bridge.worktreeCleaned", { path: error.path })),
@@ -3292,18 +3806,18 @@ export class AgentBridge {
       return;
     }
     if (error instanceof AgentUpstreamError && !isCancelled(error, active.controller.signal)) {
-      await this.handleUpstreamError(active, error, turnThread);
+      await this.handleUpstreamError(slot, active, error, turnThread);
       return;
     }
     if (
       error instanceof AgentSessionInvalidError &&
       !isCancelled(error, active.controller.signal)
     ) {
-      await this.handleSessionInvalid(active, error);
+      await this.handleSessionInvalid(slot, active, error);
       return;
     }
     if (error instanceof AgentTransientError && !isCancelled(error, active.controller.signal)) {
-      await this.handleTransient(active, error);
+      await this.handleTransient(slot, active, error);
       return;
     }
     const outcome: NonNullable<AgentUsage["outcome"]> =
@@ -3312,10 +3826,10 @@ export class AgentBridge {
         : isCancelled(error, active.controller.signal)
           ? "cancelled"
           : "failed";
-    this.settleUsage(active, outcome);
+    this.settleUsage(slot, active, outcome);
     if (error instanceof AgentExecutionUncertainError) {
       // 人之后点「继续」要接上的是这一轮的会话：它可能是这一轮新开的，正常结束前还没写进 state
-      if (turnThread) this.state.threadId = turnThread;
+      if (turnThread) slotData.threadId = turnThread;
       // The provider may have completed side effects before its result stream was lost.
       // 日志里也写一句：人点「查看日志」看到的和调用详情里是同一个原因
       this.log(`[hive] 结果未知：${error.message}`);
@@ -3383,10 +3897,10 @@ export class AgentBridge {
       () => {
         if (this.stopped) return;
         const queued = retryable.filter((message) => !this.isLocal(message.id));
-        this.pending.unshift(...queued);
+        slot.pending.unshift(...queued);
         // 排在手上另一轮后面时排队心跳照样带着原因：Server 收到不带 detail 的 running 会把它清空
         this.holdQueued(queued, { detail });
-        void this.drain();
+        void this.drainSlot(slot);
       },
       1_000 * 2 ** (attempt - 1),
     );
@@ -3427,20 +3941,26 @@ export class AgentBridge {
     const next = persona?.trim() || this.options.persona;
     if (next.trim() === this.persona.trim()) return;
     this.persona = next;
-    if (this.instructions) this.rebuildInstructions();
+    if (this.mainSlot.instructions) this.rebuildAllInstructions();
   }
 
   /** 按当前的服务器规则、工作目录和角色描述拼出系统规则 */
-  private rebuildInstructions(): void {
-    this.instructions = buildDeveloperInstructions({
+  private instructionsFor(cwd: string | undefined): string {
+    return buildDeveloperInstructions({
       compactTools: this.options.googleProfile?.endsWith(":compact") === true,
       provider: this.options.provider,
       agentName: this.options.username,
       persona: this.persona,
       serverRules: this.serverRules,
       ...(this.options.access ? { access: this.options.access } : {}),
-      ...(this.options.cwd ? { workspace: this.workspaceInfo(this.options.cwd) } : {}),
+      ...(cwd ? { workspace: this.workspaceInfo(cwd) } : {}),
     });
+  }
+
+  private rebuildAllInstructions(): void {
+    for (const slot of this.slots.values()) {
+      slot.instructions = this.instructionsFor(slot.cwd);
+    }
   }
 
   /** 自己是不是这个房间的主 Agent（名字不区分大小写，和 Server 一致） */
@@ -3466,13 +3986,15 @@ export class AgentBridge {
    * 执行过工具、或已经自动重跑过的交给人，点「重试」时一定是新会话。
    */
   private async handleSessionInvalid(
+    slot: SessionSlot,
     active: ActiveBatch,
     error: AgentSessionInvalidError,
   ): Promise<void> {
-    this.settleUsage(active, "failed");
-    delete this.state.threadId;
-    delete this.state.promptContext;
-    this.reportSession();
+    const slotData = this.slotState(slot.scope);
+    this.settleUsage(slot, active, "failed");
+    delete slotData.threadId;
+    delete slotData.promptContext;
+    this.reportSession(slot.scope);
     const live = active.messages.filter((message) => !active.cancelled.has(message.id));
     const executed = error.executed || active.toolUsed === true || active.mutated === true;
     const retried = live.some((message) => this.sessionRetried.has(message.id));
@@ -3492,8 +4014,8 @@ export class AgentBridge {
           ...this.usageReport(active),
         });
       }
-      this.pending.unshift(...live);
-      void this.drain();
+      slot.pending.unshift(...live);
+      void this.drainSlot(slot);
       return;
     }
     for (const message of active.messages) this.rememberProcessed(message.id);
@@ -3521,28 +4043,31 @@ export class AgentBridge {
    * 次数用完或不自动重试的，由人点「继续」（即重试），同样接着原会话从断点往下做。
    */
   private async handleUpstreamError(
+    slot: SessionSlot,
     active: ActiveBatch,
     error: AgentUpstreamError,
     turnThread?: string,
   ): Promise<void> {
+    const slotData = this.slotState(slot.scope);
     const threadId = error.threadId ?? turnThread;
-    if (this.options.provider === "codex" && active.toolUsed && !threadId && !this.state.threadId) {
+    if (this.options.provider === "codex" && active.toolUsed && !threadId && !slotData.threadId) {
       await this.handleSessionInvalid(
+        slot,
         active,
         new AgentSessionInvalidError("无法接回执行工具的会话", true),
       );
       return;
     }
-    this.settleUsage(active, "failed");
+    this.settleUsage(slot, active, "failed");
     // 接着出错的那个会话继续：它记得这一轮已经做过的步骤
-    if (threadId) this.state.threadId = threadId;
-    this.reportSession();
+    if (threadId) slotData.threadId = threadId;
+    this.reportSession(slot.scope);
     const live = active.messages.filter((message) => !active.cancelled.has(message.id));
     const steps = stepsNote([...active.steps.values()]);
     for (const message of live)
       this.resumeNotes.set(message.id, {
         text: `你上一轮处理下面这条消息时，因上游模型服务出错在中途中断：${error.reason}${steps}`,
-        threadId: this.state.threadId,
+        threadId: slotData.threadId,
       });
     const used = Math.max(0, ...live.map((message) => this.upstreamRetries.get(message.id) ?? 0));
     // 按失败原因决定：断网等网络回来（那几档等得久），限流、过载、5xx 等一会儿；
@@ -3620,23 +4145,35 @@ export class AgentBridge {
     const resumeAt = Date.now() + delay;
     const timer = setTimeout(() => {
       this.stopWaitingHeartbeat(timer);
-      const resume: ChatMessage[] = [];
+      const byScope = new Map<string, ChatMessage[]>();
       for (const message of live) {
         if (this.waitingResume.get(message.id) !== timer) continue;
         this.waitingResume.delete(message.id);
+        this.waitingScopes.delete(message.id);
         if (this.stopped || this.state.processedMessageIds.includes(message.id)) continue;
-        resume.push(message);
+        const scope = this.scopeOf(message);
+        const list = byScope.get(scope) ?? [];
+        list.push(message);
+        byScope.set(scope, list);
       }
-      if (resume.length === 0) {
+      if (byScope.size === 0) {
         this.syncTyping();
+        for (const slot of this.slots.values()) this.scheduleSlotIdleClose(slot);
         return;
       }
-      this.pending.unshift(...resume);
-      this.holdQueued(resume, { detail, ...(failure ? { failure } : {}) });
-      void this.drain();
+      for (const [scope, resume] of byScope) {
+        const target = this.slotOf(scope);
+        this.cancelSlotIdleTimer(target);
+        target.pending.unshift(...resume);
+        this.holdQueued(resume, { detail, ...(failure ? { failure } : {}) });
+        void this.drainSlot(target);
+      }
     }, delay);
     timer.unref?.();
-    for (const message of live) this.waitingResume.set(message.id, timer);
+    for (const message of live) {
+      this.waitingResume.set(message.id, timer);
+      this.waitingScopes.set(message.id, this.scopeOf(message));
+    }
     // Server 把 heartbeat 窗口内没有更新的 running 调用判为超时（结果未知）：等多久都照常报进度
     const heartbeat = setInterval(() => {
       const remaining = waitText(Math.max(0, resumeAt - Date.now()));
@@ -3656,6 +4193,13 @@ export class AgentBridge {
     this.waitingHeartbeats.set(timer, heartbeat);
   }
 
+  private isPending(messageId: string): boolean {
+    for (const slot of this.slots.values()) {
+      if (slot.pending.some((message) => message.id === messageId)) return true;
+    }
+    return false;
+  }
+
   /**
    * 这些消息放回了队列，Server 那边还是「执行中」：没轮到之前按心跳报「排队中」。
    * 手上正有别的一轮在跑时马上报一次，人看到的不再停在「约 0 秒后自动继续」
@@ -3666,7 +4210,7 @@ export class AgentBridge {
   ): void {
     if (messages.length === 0) return;
     for (const message of messages) this.queuedRunning.set(message.id, report);
-    if (this.active) this.beatQueued(messages.map((message) => message.id));
+    if (this.anyActiveSlot()) this.beatQueued(messages.map((message) => message.id));
     if (this.queuedHeartbeat) return;
     this.queuedHeartbeat = setInterval(() => this.beatQueued(), this.tuning.heartbeatMs);
     this.queuedHeartbeat.unref?.();
@@ -3676,10 +4220,7 @@ export class AgentBridge {
     for (const id of ids) {
       const report = this.queuedRunning.get(id);
       if (!report) continue;
-      if (
-        !this.pending.some((message) => message.id === id) ||
-        this.state.processedMessageIds.includes(id)
-      ) {
+      if (!this.isPending(id) || this.state.processedMessageIds.includes(id)) {
         this.queuedRunning.delete(id);
         continue;
       }
@@ -3714,8 +4255,12 @@ export class AgentBridge {
    * 暂时性失败（Server 忙、握手超时……）：这一轮还没开始执行，按 tuning.transientRetryDelaysMs 退避自动重试，
    * 人看到的只是「稍后自动重试」的进度；次数用完才报失败，写明还没执行、重试安全。
    */
-  private async handleTransient(active: ActiveBatch, error: AgentTransientError): Promise<void> {
-    this.settleUsage(active, "failed");
+  private async handleTransient(
+    slot: SessionSlot,
+    active: ActiveBatch,
+    error: AgentTransientError,
+  ): Promise<void> {
+    this.settleUsage(slot, active, "failed");
     const live = active.messages.filter((message) => !active.cancelled.has(message.id));
     const reason = error instanceof TaskWorkspaceBusyError ? error.reason : error.message;
     const used = Math.max(0, ...live.map((message) => this.transientRetries.get(message.id) ?? 0));
@@ -3767,22 +4312,22 @@ export class AgentBridge {
    * 有人开启了新话题（或房主清空了房间）：丢弃 Provider 旧会话，上下文只保留分隔之后的消息。
    * 在每轮开始时检查而不是监听事件：Agent 离线期间发生的分隔，上线后第一轮同样生效。
    */
-  private applyTopicBoundary(context: ChatMessage[]): ChatMessage[] {
+  private applyTopicBoundary(slot: SessionSlot, context: ChatMessage[]): ChatMessage[] {
     const boundary = context.filter((message) => message.kind === "topic").at(-1);
     if (!boundary) return context;
-    if (boundary.seq > (this.state.topicSeq ?? 0)) {
-      this.state.topicSeq = boundary.seq;
+    const slotData = this.slotState(slot.scope);
+    if (boundary.seq > (slotData.topicSeq ?? 0)) {
+      slotData.topicSeq = boundary.seq;
       // 新话题只结束本会话的各道，切回其它会话仍能接续。
-      const scope = roomSessionOf(this.currentLane());
       const parked = this.state.parkedSessions?.filter(
-        (item) => roomSessionOf(item.lane) !== scope,
+        (item) => roomSessionOf(item.lane) !== slot.scope,
       );
       if (parked?.length) this.state.parkedSessions = parked;
       else delete this.state.parkedSessions;
-      this.sessionGap = undefined;
-      if (this.state.threadId) {
+      slot.sessionGap = undefined;
+      if (slotData.threadId) {
         this.log(`[hive] #${boundary.seq} 开启了新话题，丢弃之前的会话，从新会话开始`);
-        delete this.state.threadId;
+        delete slotData.threadId;
       }
     }
     return context.filter((message) => message.seq > boundary.seq);
@@ -3790,13 +4335,15 @@ export class AgentBridge {
 
   /** 决定这一轮发完整上下文还是只发增量，并按需附带白板 */
   private async buildPrompt(
+    slot: SessionSlot,
     context: ChatMessage[],
     triggers: ChatMessage[],
   ): Promise<PreparedPrompt> {
-    const lastFull = this.state.lastFullPromptAt ? Date.parse(this.state.lastFullPromptAt) : 0;
+    const slotData = this.slotState(slot.scope);
+    const lastFull = slotData.lastFullPromptAt ? Date.parse(slotData.lastFullPromptAt) : 0;
     const previous =
-      this.state.threadId && this.state.promptContext?.threadId === this.state.threadId
-        ? this.state.promptContext
+      slotData.threadId && slotData.promptContext?.threadId === slotData.threadId
+        ? slotData.promptContext
         : undefined;
     let whiteboardSnapshot: PromptContextSnapshot | undefined;
     let membersSnapshot: PromptContextSnapshot | undefined;
@@ -3827,15 +4374,15 @@ export class AgentBridge {
           this.log(`[hive] ${error instanceof Error ? error.message : String(error)}`);
         }),
     ]);
-    const instructions = this.instructions;
+    const instructions = slot.instructions;
     const instructionsChanged =
-      Boolean(this.state.threadId) &&
-      this.state.instructionsDigest !== this.instructionsDigest(instructions);
+      Boolean(slotData.threadId) &&
+      slotData.instructionsDigest !== this.instructionsDigest(instructions);
     const full =
-      !this.state.threadId ||
+      !slotData.threadId ||
       instructionsChanged ||
-      this.state.compactedSinceFull === true ||
-      (this.state.briefTurns ?? 0) >= this.tuning.fullPromptEveryTurns ||
+      slotData.compactedSinceFull === true ||
+      (slotData.briefTurns ?? 0) >= this.tuning.fullPromptEveryTurns ||
       Date.now() - lastFull >= this.tuning.fullPromptEveryMs;
     const whiteboardUpdate = whiteboardSnapshot
       ? diffPromptContext(whiteboardSnapshot, previous?.whiteboard, full)
@@ -3856,7 +4403,7 @@ export class AgentBridge {
     ]);
     // Claude --resume 沿用会话创建时的规则。Codex 在发起回合前单独更新开发者指令。
     const rulesUpdated =
-      this.options.provider === "claude" && this.state.instructionsDigest && instructionsChanged;
+      this.options.provider === "claude" && slotData.instructionsDigest && instructionsChanged;
     const prompt = buildMentionPrompt({
       ...this.dispatchFor(triggers),
       messages: context,
@@ -3879,7 +4426,7 @@ export class AgentBridge {
       full,
       instructions,
       instructionsChanged,
-      ...(this.state.threadId ? { threadId: this.state.threadId } : {}),
+      ...(slotData.threadId ? { threadId: slotData.threadId } : {}),
       ...(whiteboardSnapshot ? { whiteboardSnapshot } : {}),
       ...(membersSnapshot ? { membersSnapshot } : {}),
     };
@@ -3919,31 +4466,32 @@ export class AgentBridge {
     return paths;
   }
 
-  private instructionsDigest(instructions = this.instructions): string {
+  private instructionsDigest(instructions: string): string {
     return createHash("sha256").update(instructions).digest("hex").slice(0, 16);
   }
 
-  private notePromptSent(prompt: PreparedPrompt): void {
+  private notePromptSent(slot: SessionSlot, prompt: PreparedPrompt): void {
+    const slotData = this.slotState(slot.scope);
     if (prompt.full) {
-      delete this.state.compactedSinceFull;
-      this.state.briefTurns = 0;
-      this.state.lastFullPromptAt = new Date().toISOString();
-      this.state.instructionsDigest = this.instructionsDigest(prompt.instructions);
+      delete slotData.compactedSinceFull;
+      slotData.briefTurns = 0;
+      slotData.lastFullPromptAt = new Date().toISOString();
+      slotData.instructionsDigest = this.instructionsDigest(prompt.instructions);
     } else {
-      this.state.briefTurns = (this.state.briefTurns ?? 0) + 1;
+      slotData.briefTurns = (slotData.briefTurns ?? 0) + 1;
     }
     delete this.state.whiteboardDigest;
-    const threadId = this.state.threadId;
-    if (prompt.threadId !== threadId || this.state.promptContext?.threadId !== threadId) {
-      delete this.state.promptContext;
+    const threadId = slotData.threadId;
+    if (prompt.threadId !== threadId || slotData.promptContext?.threadId !== threadId) {
+      delete slotData.promptContext;
     }
     // Some runtimes recover a missing thread themselves. A delta sent to that replacement
     // cannot establish a full baseline; send fresh snapshots on the next wake instead.
     if (!threadId || (!prompt.full && prompt.threadId !== threadId)) return;
-    const context = this.state.promptContext ?? { threadId };
+    const context = slotData.promptContext ?? { threadId };
     if (prompt.whiteboardSnapshot) context.whiteboard = prompt.whiteboardSnapshot;
     if (prompt.membersSnapshot) context.members = prompt.membersSnapshot;
-    this.state.promptContext = context;
+    slotData.promptContext = context;
   }
 }
 

@@ -37,6 +37,19 @@ describe("Hive MCP provider configuration", () => {
       "X-Hive-Room": "general",
       "X-Hive-Agent-Name": encodeURIComponent("小明-codex"),
     });
+    expect(hiveMcpHeaders({ ...connection, session: "main" })).toEqual({
+      Authorization: "Bearer secret-token",
+      "X-Hive-Room": "general",
+      "X-Hive-Agent-Name": encodeURIComponent("小明-codex"),
+      "X-Hive-Session": "main",
+    });
+    expect(acpHiveMcpServer({ ...connection, session: "sub-123" }).headers).toContainEqual({
+      name: "X-Hive-Session",
+      value: "sub-123",
+    });
+    expect(codexHiveMcpOverrides({ ...connection, session: "sub-123" })).toContain(
+      'mcp_servers.hive.http_headers={"X-Hive-Room"="general","X-Hive-Agent-Name"="%E5%B0%8F%E6%98%8E-codex","X-Hive-Session"="sub-123"}',
+    );
   });
 
   it("generates provider-native remote MCP configuration", () => {
