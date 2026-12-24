@@ -1410,4 +1410,16 @@ describe("侧栏房间行布局与置顶视觉（#25805）", () => {
       /\.room-item-row:has\(\.session-expand\)\s+\.room-item-main\s*\{[^}]*padding-left:\s*0;/,
     );
   });
+
+  it("触屏下置顶带子会话的房间与整组置顶的飞书组头不右偏，统一对齐 24px 左侧轨道（#25872）", () => {
+    expect(sessionsCss).not.toContain(".room-item-row:has(.room-drag-handle) .btn.session-expand");
+    expect(shellCss).not.toContain(".room-group.pinned .room-group-toggle");
+    expect(shellCss).not.toContain(".room-group.pinned .room-group-head .room-drag-handle");
+    expect(shellCss).toMatch(
+      /\.room-pinned-heading-icon,\s*\.room-group-chevron\s*\{[^}]*width:\s*24px;/,
+    );
+    expect(sessionsCss).toMatch(
+      /@media\s*\(hover:\s*none\)\s*\{[^}]*\.room-item\s+\.btn\.session-expand\s*\{[^}]*--btn-height:\s*24px;/,
+    );
+  });
 });

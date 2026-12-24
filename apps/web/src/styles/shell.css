@@ -633,16 +633,6 @@
   .room-group-head {
     -webkit-touch-callout: none;
   }
-
-  /* 整组置顶：把手常显在最左边，箭头往右让一格 */
-  .room-group.pinned .room-group-head .room-drag-handle {
-    display: grid;
-    width: 16px;
-  }
-
-  .room-group.pinned .room-group-toggle {
-    padding-left: 16px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2421,21 +2411,16 @@ div.member[role="button"] {
   opacity: 1;
 }
 
-/* 有子会话展开箭头时，桌面端由整行拖动（同飞书整组置顶），避免把手压在箭头上 */
+/* 有子会话展开箭头时，桌面端由整行拖动、触屏走「⋯」菜单排序，保持左侧轨道单轨对齐、不与箭头重叠 */
 .room-item-row:has(.session-expand) .room-drag-handle {
   display: none;
 }
 
-/* 触屏没有悬停：把手常显，从把手拖；有展开箭头时并排让位不重叠 */
+/* 触屏没有悬停：无展开箭头的置顶行常显 24px 把手，从把手拖 */
 @media (hover: none) {
   .room-drag-handle {
     width: 24px;
     opacity: 0.6;
-  }
-
-  .room-item-row:has(.session-expand) .room-drag-handle {
-    display: grid;
-    width: 16px;
   }
 }
 

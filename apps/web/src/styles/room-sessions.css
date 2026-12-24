@@ -18,9 +18,6 @@
   .room-item .btn.session-expand {
     --btn-height: 24px;
   }
-  .room-item-row:has(.room-drag-handle) .btn.session-expand {
-    margin-left: 16px;
-  }
 }
 .session-branch {
   position: relative;
