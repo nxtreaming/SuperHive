@@ -70,8 +70,8 @@ describe("isAgentLatestCandidate & findLatestAgentMessage", () => {
     expect(findLatestAgentMessage(messages, "build", "grok", "any")?.seq).toBe(15);
 
     const indexed = indexLatestAgentMessages(messages, "build", undefined);
-    expect(indexed.inSession.get("grok")?.seq).toBe(10);
-    expect(indexed.inRoom.get("grok")?.seq).toBe(15);
+    expect(indexed.get("grok")?.seq).toBe(10);
+    expect(indexLatestAgentMessages(messages, "build", s1).get("grok")?.seq).toBe(15);
   });
 });
 
@@ -106,7 +106,8 @@ describe("fetchLatestAgentMessage", () => {
       senderName: "Grok",
     });
 
-    expect(found?.seq).toBe(27);
+    expect(found.message?.seq).toBe(27);
+    expect(found.truncated).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[0]![0])).toContain("roomId=build&sender=Grok&limit=20");
     expect(String(fetchMock.mock.calls[1]![0])).toContain("beforeSeq=29");
@@ -134,7 +135,8 @@ describe("fetchLatestAgentMessage", () => {
       fallbackRoom: true,
     });
 
-    expect(found?.seq).toBe(50);
+    expect(found.message?.seq).toBe(50);
+    expect(found.truncated).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[0]![0])).toContain(`sessionId=${s1}`);
     expect(String(fetchMock.mock.calls[1]![0])).not.toContain("sessionId=");
@@ -159,7 +161,29 @@ describe("fetchLatestAgentMessage", () => {
       fallbackRoom: true,
     });
 
-    expect(found?.seq).toBe(88);
+    expect(found.message?.seq).toBe(88);
+    expect(found.truncated).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks truncated when the 5-page cap is reached with hasMore=true", async () => {
+    let seq = 200;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      jsonResponse({
+        messages: [msg(seq--, { senderName: "Grok", kind: "receipt" })],
+        hasMore: true,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const found = await fetchLatestAgentMessage({
+      base: "http://127.0.0.1:8787",
+      authToken: "tok",
+      roomId: "build",
+      senderName: "Grok",
+    });
+
+    expect(found).toEqual({ message: undefined, truncated: true });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 });

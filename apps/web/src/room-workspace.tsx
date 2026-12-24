@@ -789,7 +789,7 @@ export function useRoomWorkspace({
     [room.messages, currentRoomId, sessionId],
   );
   function latestAgentMessageSeq(name: string): number | undefined {
-    return latestAgentMessages.inSession.get(name.toLocaleLowerCase())?.seq;
+    return latestAgentMessages.get(name.toLocaleLowerCase())?.seq;
   }
   function openAgentLatestMessage(name: string) {
     void locateLatestBySender(name, {

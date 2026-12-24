@@ -797,4 +797,136 @@ describe("locating an agent's latest message", () => {
     expect(fetch).not.toHaveBeenCalled();
     expect(setGotoNotice).toHaveBeenCalledWith("@distant-bot 在已加载的消息里还没有发过消息。");
   });
+
+  it("does not silently dead-click in remote read-only rooms without switchSession when agent only spoke in a sub-session", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(8, { senderName: "codex", sessionId: subId, content: "子会话发言" });
+    const mainMsg = message(9, { senderName: "helper", content: "主对话发言" });
+    render(<Harness snapshot={[subMsg, mainMsg]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("codex", {
+        remote: true,
+        hasSessions: true,
+        roomFirstSeq: 1,
+        roomLatestSeq: 9,
+      }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(jump.pendingJumpId).toBeUndefined();
+    expect(setGotoNotice).toHaveBeenCalledWith("@codex 在已加载的消息里还没有发过消息。");
+  });
+
+  it("ignores cross-session search hits when switchSession is unavailable", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(2, {
+      senderName: "codex",
+      sessionId: subId,
+      content: "旧服务端跨会话结果",
+    });
+    const mainMsg = message(20, { senderName: "helper", content: "主对话发言" });
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ messages: [subMsg], hasMore: false }), { status: 200 }),
+    );
+    render(<Harness snapshot={[mainMsg]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("codex", {
+        hasSessions: true,
+        roomFirstSeq: 1,
+        roomLatestSeq: 20,
+      }),
+    );
+
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(setGotoNotice).toHaveBeenCalledWith("@codex 在这个房间还没有发过消息。");
+  });
+
+  it("does not jump to a stale cached cross-session message recalled while /api/search is in flight", async () => {
+    const subId = "00000000-0000-4000-8000-0000000000a1";
+    const subMsg = message(8, { senderName: "codex", sessionId: subId, content: "即将撤回" });
+    const mainMsg = message(9, { senderName: "helper", content: "主对话" });
+    const switchSession = vi.fn();
+    const view = render(<Harness snapshot={[subMsg, mainMsg]} switchSession={switchSession} />);
+    const finishSearch = delayNextPage();
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateLatestBySender("codex", {
+        hasSessions: true,
+        sessionFirstSeq: 9,
+        roomFirstSeq: 8,
+        roomLatestSeq: 9,
+      });
+    });
+
+    // 请求期间该子会话消息被撤回，快照更新带 deletedAt 且服务端搜索返回空
+    view.rerender(
+      <Harness
+        snapshot={[{ ...subMsg, content: "", deletedAt: at }, mainMsg]}
+        switchSession={switchSession}
+      />,
+    );
+    await act(async () => {
+      finishSearch(new Response(JSON.stringify({ messages: [], hasMore: false }), { status: 200 }));
+      await pending;
+    });
+
+    expect(switchSession).not.toHaveBeenCalled();
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(setGotoNotice).toHaveBeenCalledWith("@codex 在这个房间还没有发过消息。");
+  });
+
+  it("aborts an in-flight search when a subsequent click enters the local !needServer notice branch", async () => {
+    const recent = message(20, { senderName: "helper" });
+    const oldA = message(3, { senderName: "bot-a" });
+    let capturedSignal: AbortSignal | undefined;
+    let finishSearch!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce((_input, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise((resolve) => {
+        finishSearch = resolve;
+      });
+    });
+    render(<Harness snapshot={[recent]} />);
+
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateLatestBySender("bot-a", { roomFirstSeq: 1, roomLatestSeq: 20 });
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    await act(async () =>
+      jump.locateLatestBySender("quiet-bot", { roomFirstSeq: 20, roomLatestSeq: 20 }),
+    );
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(setGotoNotice).toHaveBeenCalledWith("@quiet-bot 在这个房间还没有发过消息。");
+
+    await act(async () => {
+      finishSearch(
+        new Response(JSON.stringify({ messages: [oldA], hasMore: false }), { status: 200 }),
+      );
+      await pending;
+    });
+
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(latestMessages).toEqual([recent]);
+  });
+
+  it("treats roomFirstSeq === 0 with no messages as an empty room even when roomLatestSeq is non-zero", async () => {
+    render(<Harness snapshot={[]} />);
+
+    await act(async () =>
+      jump.locateLatestBySender("ghost-bot", {
+        remote: true,
+        roomFirstSeq: 0,
+        roomLatestSeq: 50,
+      }),
+    );
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(setGotoNotice).toHaveBeenCalledWith("@ghost-bot 在这个房间还没有发过消息。");
+  });
 });

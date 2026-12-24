@@ -681,18 +681,24 @@ export function useMessageJump({
     const roomId = currentRoomIdRef.current;
     const startSessionId = sessionIdRef.current;
     const currentMessages = messagesRef.current;
+    const canSwitchSession = Boolean(switchSession);
     const inSession = findLatestAgentMessage(currentMessages, roomId, senderName, startSessionId);
     if (inSession) {
       jumpToMessage(inSession.id);
       return;
     }
-    const inOtherSession = context.hasSessions
-      ? findLatestAgentMessage(currentMessages, roomId, senderName, "any")
-      : undefined;
+    const inOtherSession =
+      context.hasSessions && canSwitchSession
+        ? findLatestAgentMessage(currentMessages, roomId, senderName, "any")
+        : undefined;
     const sessionMessages = currentMessages.filter(
       (message) => message.roomId === roomId && message.sessionId === startSessionId,
     );
     const earliestInSession = sessionMessages[0]?.seq;
+    const roomEmpty =
+      messagesLoaded &&
+      currentMessages.length === 0 &&
+      (context.roomLatestSeq === 0 || context.roomFirstSeq === 0);
     const currentSessionComplete =
       messagesLoaded &&
       (context.sessionFirstSeq === 0 ||
@@ -701,15 +707,16 @@ export function useMessageJump({
           earliestInSession <= context.sessionFirstSeq) ||
         (!context.hasSessions &&
           ((context.roomFirstSeq !== undefined &&
+            context.roomFirstSeq > 0 &&
             earliestInSession !== undefined &&
             earliestInSession <= context.roomFirstSeq) ||
-            (currentMessages.length === 0 && context.roomLatestSeq === 0))));
-    const roomEmpty = messagesLoaded && currentMessages.length === 0 && context.roomLatestSeq === 0;
+            roomEmpty)));
     const roomComplete =
       roomEmpty ||
       (messagesLoaded &&
         !context.hasSessions &&
         context.roomFirstSeq !== undefined &&
+        context.roomFirstSeq > 0 &&
         currentMessages[0]?.seq !== undefined &&
         currentMessages[0]!.seq <= context.roomFirstSeq);
 
@@ -717,13 +724,14 @@ export function useMessageJump({
       !context.remote &&
       Boolean(meta && authToken) &&
       !roomComplete &&
-      (!currentSessionComplete || Boolean(context.hasSessions));
+      (!currentSessionComplete || (Boolean(context.hasSessions) && canSwitchSession));
 
     if (!needServer) {
       if (inOtherSession) {
         jumpToMessage(inOtherSession.id);
         return;
       }
+      beginNavigation(roomId);
       setGotoNotice(
         context.remote && !roomComplete
           ? t("@{0} 在已加载的消息里还没有发过消息。", { 0: senderName })
@@ -740,21 +748,29 @@ export function useMessageJump({
       currentRoomIdRef.current === roomId &&
       sessionIdRef.current === startSessionId;
     try {
-      const found = await fetchLatestAgentMessage({
+      const result = await fetchLatestAgentMessage({
         base,
         authToken: authToken!,
         roomId,
         senderName,
-        ...(context.hasSessions && !currentSessionComplete
-          ? { sessionScope: startSessionId ?? "main", fallbackRoom: true }
+        ...(context.hasSessions && (!currentSessionComplete || !canSwitchSession)
+          ? { sessionScope: startSessionId ?? "main", fallbackRoom: canSwitchSession }
           : {}),
         signal: controller.signal,
       });
       if (!valid()) return;
       if (searchAbortRef.current === controller) searchAbortRef.current = undefined;
+      const found =
+        result.message && (canSwitchSession || result.message.sessionId === startSessionId)
+          ? result.message
+          : undefined;
       if (!found) {
-        if (inOtherSession) {
-          jumpToMessage(inOtherSession.id);
+        const freshFallback =
+          result.truncated && context.hasSessions && canSwitchSession
+            ? findLatestAgentMessage(messagesRef.current, roomId, senderName, "any")
+            : undefined;
+        if (freshFallback) {
+          jumpToMessage(freshFallback.id);
           return;
         }
         setGotoNotice(t("@{0} 在这个房间还没有发过消息。", { 0: senderName }));

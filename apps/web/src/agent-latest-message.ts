@@ -48,28 +48,25 @@ export function findLatestAgentMessage(
   return latest;
 }
 
-/** 一次遍历按发送人小写名索引当前会话与整间房里已加载的最近一条 Agent 消息 */
+/** 一次遍历按发送人小写名索引当前会话里已加载的最近一条 Agent 消息 */
 export function indexLatestAgentMessages(
   messages: readonly ChatMessage[],
   roomId: string,
   sessionId: string | undefined,
-): {
-  inSession: ReadonlyMap<string, ChatMessage>;
-  inRoom: ReadonlyMap<string, ChatMessage>;
-} {
+): ReadonlyMap<string, ChatMessage> {
   const inSession = new Map<string, ChatMessage>();
-  const inRoom = new Map<string, ChatMessage>();
   for (const message of messages) {
-    if (message.roomId !== roomId || !isAgentLatestCandidate(message)) continue;
+    if (
+      message.roomId !== roomId ||
+      message.sessionId !== sessionId ||
+      !isAgentLatestCandidate(message)
+    )
+      continue;
     const key = message.senderName.toLocaleLowerCase();
-    const prevRoom = inRoom.get(key);
-    if (!prevRoom || message.seq > prevRoom.seq) inRoom.set(key, message);
-    if (message.sessionId === sessionId) {
-      const prevSession = inSession.get(key);
-      if (!prevSession || message.seq > prevSession.seq) inSession.set(key, message);
-    }
+    const prev = inSession.get(key);
+    if (!prev || message.seq > prev.seq) inSession.set(key, message);
   }
-  return { inSession, inRoom };
+  return inSession;
 }
 
 async function searchLatestPage(options: {
@@ -83,6 +80,7 @@ async function searchLatestPage(options: {
   inScope: ChatMessage | undefined;
   anyRoom: ChatMessage | undefined;
   serverIgnoredScope: boolean;
+  truncated: boolean;
 }> {
   const expectedSessionId =
     options.sessionScope === undefined || options.sessionScope === "main"
@@ -91,6 +89,7 @@ async function searchLatestPage(options: {
   let beforeSeq: number | undefined;
   let anyRoom: ChatMessage | undefined;
   let serverIgnoredScope = false;
+  let truncated = false;
   for (let page = 0; page < MAX_SEARCH_PAGES; page += 1) {
     const params = new URLSearchParams({
       roomId: options.roomId,
@@ -114,7 +113,7 @@ async function searchLatestPage(options: {
       if (!isAgentLatestCandidate(message, options.senderName)) continue;
       if (!anyRoom || message.seq > anyRoom.seq) anyRoom = message;
       if (!options.sessionScope || message.sessionId === expectedSessionId) {
-        return { inScope: message, anyRoom, serverIgnoredScope };
+        return { inScope: message, anyRoom, serverIgnoredScope, truncated: false };
       }
     }
     const oldest = payload.messages.at(-1)?.seq;
@@ -125,9 +124,13 @@ async function searchLatestPage(options: {
     ) {
       break;
     }
+    if (page === MAX_SEARCH_PAGES - 1) {
+      truncated = true;
+      break;
+    }
     beforeSeq = oldest;
   }
-  return { inScope: undefined, anyRoom, serverIgnoredScope };
+  return { inScope: undefined, anyRoom, serverIgnoredScope, truncated };
 }
 
 export type FetchLatestAgentMessageOptions = {
@@ -146,14 +149,22 @@ export type FetchLatestAgentMessageOptions = {
  * 向服务端查指定 Agent 在房间里最近一条有效发言：
  * - 带 sessionScope 时先在当前会话里找；若没有且允许 fallbackRoom，再回退到整间房。
  * - 兼容旧服务端（忽略 sessionId 参数）：首轮已拿到的跨会话最新一条可直接复用，不重复请求。
+ * - truncated 表示达到分页上限仍有 hasMore（服务端未穷举完），调用方可据此决定是否用本地最新快照兜底。
  */
 export async function fetchLatestAgentMessage(
   options: FetchLatestAgentMessageOptions,
-): Promise<ChatMessage | undefined> {
+): Promise<{ message: ChatMessage | undefined; truncated: boolean }> {
   const first = await searchLatestPage(options);
-  if (first.inScope) return first.inScope;
-  if (!options.sessionScope || !options.fallbackRoom) return undefined;
-  if (first.serverIgnoredScope) return first.anyRoom;
+  if (first.inScope) return { message: first.inScope, truncated: false };
+  if (!options.sessionScope || !options.fallbackRoom) {
+    return { message: undefined, truncated: first.truncated };
+  }
+  if (first.serverIgnoredScope) {
+    return {
+      message: first.anyRoom,
+      truncated: first.anyRoom ? false : first.truncated,
+    };
+  }
   const fallback = await searchLatestPage({
     base: options.base,
     authToken: options.authToken,
@@ -161,5 +172,6 @@ export async function fetchLatestAgentMessage(
     senderName: options.senderName,
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  return fallback.inScope ?? fallback.anyRoom;
+  const message = fallback.inScope ?? fallback.anyRoom;
+  return { message, truncated: message ? false : fallback.truncated };
 }
