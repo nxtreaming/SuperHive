@@ -230,6 +230,21 @@ export class RuntimeProfileStore {
     return row?.profile_id ?? "cli";
   }
 
+  /** 查询官方订阅登录态（yes / no / unknown） */
+  loginStatus(provider: RuntimeCredentialProvider): Promise<"yes" | "no" | "unknown"> {
+    return this.login(provider);
+  }
+
+  /** 后台执行 `claude auth login` 时的环境清理：去掉终端导出的代理/API key 覆盖，保留自定义配置目录 */
+  claudeLoginEnv(): { set: Record<string, string>; unset: string[] } {
+    const set: Record<string, string> = {};
+    if (this.credentials.env.CLAUDE_CONFIG_DIR) set.CLAUDE_CONFIG_DIR = this.credentials.claudeDir;
+    const unset = Object.keys({ ...process.env, ...this.credentials.env }).filter((k) =>
+      claudeRoute.test(k),
+    );
+    return { set, unset };
+  }
+
   /** 只在写入前确认已知的未登录状态。登录状态未知时仍由 Bridge 在模型调用前核实。 */
   async requireClaudeLogin() {
     if ((await this.login("claude")) === "no")

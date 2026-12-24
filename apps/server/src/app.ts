@@ -279,6 +279,7 @@ import { remoteKeyOf } from "./remote/remote-key.js";
 import { claudeLocator, claudeRoomGuesser, type RoomGuesser } from "./im/im-room-guess.js";
 import { ImStore } from "./im/im-store.js";
 import { SecretBox } from "./im/secret-box.js";
+import type { RuntimeLoginSpawner } from "./runtime-login.js";
 import { RuntimeProfileStore, type RuntimeProfileStoreOptions } from "./runtime-profiles.js";
 import { MailStore } from "./mail/mail-store.js";
 import { MailHub } from "./mail/mail-hub.js";
@@ -425,6 +426,10 @@ export type BuildAppOptions = {
   branchCheckMs?: number;
   /** 在本机终端里打开 Agent 会话；测试里替换掉，不真的开窗口 */
   openTerminal?: (command: string) => Promise<void>;
+  /** 后台运行官方订阅登录命令（`claude auth login`）；测试里替换掉，不真的拉起浏览器 */
+  spawnRuntimeLogin?: RuntimeLoginSpawner;
+  runtimeLoginTimeoutMs?: number;
+  runtimeLoginGraceMs?: number;
   /** 在访达 / 资源管理器里选中文件；测试里替换掉，不真的打开 */
   revealInFolder?: (file: string) => Promise<void>;
   /** 用系统默认应用打开文件；测试里替换掉，不真的打开 */
@@ -2828,10 +2833,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ? {
           openTerminal: () =>
             Promise.reject(new HiveError("SANDBOX_DISABLED", serverText("error.sandbox.disabled"))),
+          spawnRuntimeLogin: () => {
+            throw new HiveError("SANDBOX_DISABLED", serverText("error.sandbox.disabled"));
+          },
         }
-      : options.openTerminal
-        ? { openTerminal: options.openTerminal }
-        : {}),
+      : {
+          ...(options.openTerminal ? { openTerminal: options.openTerminal } : {}),
+          ...(options.spawnRuntimeLogin ? { spawnRuntimeLogin: options.spawnRuntimeLogin } : {}),
+          ...(options.runtimeLoginTimeoutMs !== undefined
+            ? { runtimeLoginTimeoutMs: options.runtimeLoginTimeoutMs }
+            : {}),
+          ...(options.runtimeLoginGraceMs !== undefined
+            ? { runtimeLoginGraceMs: options.runtimeLoginGraceMs }
+            : {}),
+        }),
     ...(options.revealInFolder ? { revealInFolder: options.revealInFolder } : {}),
     ...(sandbox
       ? {

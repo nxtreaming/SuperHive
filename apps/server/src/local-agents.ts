@@ -2035,6 +2035,47 @@ export class LocalAgentSupervisor {
   }
 
   /**
+   * 后台运行官方订阅登录命令（目前支持 `claude auth login`）用的命令路径与环境：
+   * 沿用登录 PATH 与 SuperHive 网络代理设置，去掉终端可能导出的 ANTHROPIC_* 等覆盖项，不改动 ~/.claude/settings.json。
+   */
+  async runtimeLoginLaunch(provider: "claude"): Promise<{
+    provider: "claude";
+    command: string;
+    args: string[];
+    env: NodeJS.ProcessEnv;
+    cwd: string;
+  }> {
+    let proxy: ProxyEnvPatch | undefined;
+    try {
+      proxy = this.options.proxyEnv?.();
+    } catch {
+      proxy = undefined;
+    }
+    const base = applyProxyEnv(await this.commandEnv(), proxy);
+    const clean = this.options.runtimeProfiles?.claudeLoginEnv();
+    const env = applyProxyEnv(base, clean) as NodeJS.ProcessEnv;
+    if (process.platform === "win32" && env.PATH !== undefined) {
+      for (const key of Object.keys(env)) {
+        if (key !== "PATH" && key.toUpperCase() === "PATH") delete env[key];
+      }
+    }
+    let binary = PROVIDER_COMMANDS[provider];
+    if (this.options.launchTargets) {
+      const targets = await this.options.launchTargets().catch(() => undefined);
+      const found = targets?.[provider];
+      if (found?.runnable && found.path) binary = found.path;
+    }
+    const resolved = resolveCommand(binary, { env });
+    return {
+      provider,
+      command: resolved.command,
+      args: [...resolved.args, "auth", "login"],
+      env,
+      cwd: homedir(),
+    };
+  }
+
+  /**
    * 「接入 Agent」里装了哪些运行时。有设置里那份检测（launchTargets）时直接用它，不另外缓存：它自己缓存
    * 60 秒、装好升级完就作废，两处说法始终一致；没有时按命令名探测（最多同时 3 个），结果缓存 60 秒
    */

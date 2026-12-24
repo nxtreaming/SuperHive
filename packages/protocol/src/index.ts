@@ -3416,12 +3416,39 @@ export const switchRuntimeProfileRequestSchema = z.union([
 export const importCcSwitchProvidersRequestSchema = z.object({
   ids: z.array(z.string().min(1).max(200)).min(1).max(50),
 });
+export const runtimeLoginStateSchema = z.enum([
+  "idle",
+  "pending",
+  "succeeded",
+  "failed",
+  "timed_out",
+  "cancelled",
+]);
+export const startRuntimeLoginRequestSchema = z.object({
+  reopen: z.boolean().optional(),
+});
+export const runtimeLoginSessionSchema = z.object({
+  provider: runtimeCredentialProviderSchema,
+  state: runtimeLoginStateSchema,
+  id: z.string().optional(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
+  errorText: serverTextSchema.optional(),
+});
+export const runtimeLoginResponseSchema = z.object({
+  session: runtimeLoginSessionSchema,
+  profiles: runtimeProfilesSchema.optional(),
+});
 export type RuntimeProfile = z.infer<typeof runtimeProfileSchema>;
 export type CcSwitchProvider = z.infer<typeof ccSwitchProviderSchema>;
 export type RuntimeProfiles = z.infer<typeof runtimeProfilesSchema>;
 export type CreateRuntimeProfileRequest = z.infer<typeof createRuntimeProfileRequestSchema>;
 export type UpdateRuntimeProfileRequest = z.infer<typeof updateRuntimeProfileRequestSchema>;
 export type SwitchRuntimeProfileRequest = z.infer<typeof switchRuntimeProfileRequestSchema>;
+export type RuntimeLoginState = z.infer<typeof runtimeLoginStateSchema>;
+export type RuntimeLoginSession = z.infer<typeof runtimeLoginSessionSchema>;
+export type RuntimeLoginResponse = z.infer<typeof runtimeLoginResponseSchema>;
 
 /**
  * Agent CLI 的配置面板（只限本机房主）：在接入地址与密钥之外，补上模型等附加项、常用行为设置、

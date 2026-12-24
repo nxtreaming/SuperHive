@@ -261,6 +261,39 @@ describe("ProfilesSection", () => {
     expect((await screen.findByRole("status")).textContent).toContain("已打开终端");
   });
 
+  it("signs in via browser when picking an unsigned official subscription as Hive default, then confirms", async () => {
+    const loggedInProfiles = profiles({
+      hiveDefault: "cli",
+      official: { active: false, login: "yes", loginCommand: "claude auth login", leftover: [] },
+    });
+    const client = {
+      ...api(profiles({ hiveDefault: "cli" })),
+      setHiveDefault: vi.fn(async (hiveDefault: string) =>
+        result({ ...loggedInProfiles, hiveDefault }),
+      ),
+      startRuntimeLogin: vi.fn(async () => ({
+        session: { provider: "claude" as const, state: "succeeded" as const, id: "s1" },
+        profiles: loggedInProfiles,
+      })),
+      runtimeLoginStatus: vi.fn(),
+      cancelRuntimeLogin: vi.fn(),
+    };
+    renderSection(client);
+    const picker = await screen.findByRole("combobox", { name: "Hive 默认配置" });
+    fireEvent.click(picker);
+    const officialOption = await screen.findByRole("option", { name: /官方订阅/ });
+    expect(officialOption.getAttribute("aria-disabled")).toBeNull();
+    expect(officialOption.textContent).toContain("未登录，选中后登录");
+    fireEvent.click(officialOption);
+    await waitFor(() => expect(client.startRuntimeLogin).toHaveBeenCalledWith("claude", undefined));
+    await screen.findByRole("alertdialog", { name: "将「官方订阅」设为 Hive 默认配置？" });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "设为默认" }));
+    });
+    expect(client.setHiveDefault).toHaveBeenCalledWith("official");
+    expect(screen.getByText("已登录")).toBeTruthy();
+  });
+
   it("adds a profile only with a valid URL and key", async () => {
     const { client } = renderSection();
     fireEvent.click(await screen.findByRole("button", { name: "添加" }));

@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { RuntimeProfileProvider, RuntimeProfile, RuntimeProfiles } from "@superhive/protocol";
 import { isGoogleAgent } from "@superhive/protocol";
-import { ProfilePicker, profileLabel } from "./agent-profile";
+import {
+  ClaudeOfficialLoginStatus,
+  needsClaudeLogin,
+  ProfilePicker,
+  profileLabel,
+  useClaudeOfficialLogin,
+} from "./agent-profile";
 import { confirmAction } from "./confirm-dialog";
 import { Button, IconButton } from "./button";
 import { ConfirmPopover } from "./confirm-popover";
@@ -31,7 +37,17 @@ export type RuntimeProfilesApi = Pick<
   | "importCcSwitchProviders"
   | "openRuntimeLogin"
 > &
-  Partial<Pick<LocalAgentsState, "setHiveDefault">>;
+  Partial<
+    Pick<
+      LocalAgentsState,
+      | "setHiveDefault"
+      | "mode"
+      | "hostLabel"
+      | "startRuntimeLogin"
+      | "runtimeLoginStatus"
+      | "cancelRuntimeLogin"
+    >
+  >;
 
 const errorMessage = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
@@ -107,25 +123,59 @@ export function ProfilesSection({
   }, [drafting]);
   const draftOpenedFrom = useReturnFocusOnClose(drafting, (key) => anchors.current.get(key));
 
-  const run = async (action: () => Promise<RuntimeProfilesResult>, target?: "default") => {
-    setDefaultFeedback(undefined);
-    setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
-    setSwitched(undefined);
-    try {
-      const result = await action();
-      setData(result.profiles);
-      if (result.imported !== undefined) setNotice(t("导入了 {0} 套。", { 0: result.imported }));
-      return result;
-    } catch (reason) {
-      if (target === "default") setDefaultFeedback({ error: errorMessage(reason) });
-      else setError(errorMessage(reason));
-      return undefined;
-    } finally {
-      setBusy(false);
-    }
-  };
+  const run = useCallback(
+    async (action: () => Promise<RuntimeProfilesResult>, target?: "default") => {
+      setDefaultFeedback(undefined);
+      setBusy(true);
+      setError(undefined);
+      setNotice(undefined);
+      setSwitched(undefined);
+      try {
+        const result = await action();
+        setData(result.profiles);
+        if (result.imported !== undefined) setNotice(t("导入了 {0} 套。", { 0: result.imported }));
+        return result;
+      } catch (reason) {
+        if (target === "default") setDefaultFeedback({ error: errorMessage(reason) });
+        else setError(errorMessage(reason));
+        return undefined;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [],
+  );
+
+  const confirmAndSetDefault = useCallback(
+    async (id: string, currentData: RuntimeProfiles) => {
+      if (
+        !api.setHiveDefault ||
+        !(await confirmAction({
+          title: t("将「{0}」设为 Hive 默认配置？", { 0: profileLabel(currentData, id) }),
+          message: t(
+            "跟随默认的 Agent 空闲后会切换到新配置的默认模型，新开模型会话。固定配置和终端不变。",
+          ),
+          confirmLabel: t("设为默认"),
+        }))
+      )
+        return;
+      const result = await run(() => api.setHiveDefault!(id), "default");
+      if (result) setDefaultFeedback({ saved: true });
+    },
+    [api.setHiveDefault, run],
+  );
+
+  const claudeLogin = useClaudeOfficialLogin({
+    api,
+    onProfilesUpdate: setData,
+    onLoggedIn: (target, nextProfiles) => {
+      if (target === "default:official") {
+        void confirmAndSetDefault("official", nextProfiles);
+      } else if (target === "row") {
+        setNotice(t("已登录官方订阅。"));
+      }
+    },
+  });
 
   if (!data) {
     return error ? (
@@ -145,21 +195,17 @@ export function ProfilesSection({
         [p.name, p.baseUrl].some((value) => value?.toLowerCase().includes(query)),
       )
     : data.profiles;
+  const remoteDevice = api.mode === "device";
   const hiveDefault = provider === "claude" ? data.hiveDefault : undefined;
   const changeDefault = async (id: string) => {
-    if (
-      !api.setHiveDefault ||
-      !(await confirmAction({
-        title: t("将「{0}」设为 Hive 默认配置？", { 0: profileLabel(data, id) }),
-        message: t(
-          "跟随默认的 Agent 空闲后会切换到新配置的默认模型，新开模型会话。固定配置和终端不变。",
-        ),
-        confirmLabel: t("设为默认"),
-      }))
-    )
+    if (!api.setHiveDefault) return;
+    setDefaultFeedback(undefined);
+    if (needsClaudeLogin(data, id)) {
+      await claudeLogin.start("default:official");
       return;
-    const result = await run(() => api.setHiveDefault!(id), "default");
-    if (result) setDefaultFeedback({ saved: true });
+    }
+    if (claudeLogin.active) claudeLogin.cancel();
+    await confirmAndSetDefault(id, data);
   };
   const anchor = (key: string) => ({ current: anchors.current.get(key) ?? null });
   const ref = (key: string) => (element: HTMLButtonElement | null) => {
@@ -208,6 +254,7 @@ export function ProfilesSection({
     badges,
     meta,
     body,
+    footer,
     profile,
   }: {
     key: string;
@@ -216,6 +263,7 @@ export function ProfilesSection({
     badges?: ReactNode;
     meta?: ReactNode;
     body?: ReactNode;
+    footer?: ReactNode;
     profile?: RuntimeProfile;
   }) => (
     <li key={key} className={`runtime-provider ${active ? "active" : ""}`}>
@@ -233,6 +281,7 @@ export function ProfilesSection({
         </div>
         {meta && <div className="runtime-provider-meta">{meta}</div>}
         {active && body && <div className="runtime-provider-body">{body}</div>}
+        {footer && <div className="runtime-provider-body">{footer}</div>}
       </div>
       <div className="runtime-provider-actions">
         {!google && !active && (
@@ -388,6 +437,20 @@ export function ProfilesSection({
     ) : (
       <>
         <span>{t("在终端运行 {0} 登录", { 0: official.loginCommand })}</span>
+        {provider === "claude" && api.startRuntimeLogin && !remoteDevice && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="runtime-provider-login"
+            disabled={busy || claudeLogin.busy}
+            onClick={() => {
+              setError(undefined);
+              void claudeLogin.start("row");
+            }}
+          >
+            {t("浏览器登录")}
+          </Button>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -445,9 +508,16 @@ export function ProfilesSection({
             data={data}
             value={hiveDefault}
             onChange={(id) => void changeDefault(id)}
-            disabled={busy}
+            disabled={busy || claudeLogin.busy}
+            remoteDevice={remoteDevice}
           />
-          {defaultFeedback?.error ? (
+          {claudeLogin.active && claudeLogin.state.target === "default:official" ? (
+            <ClaudeOfficialLoginStatus
+              login={claudeLogin}
+              canOpenTerminal={!remoteDevice}
+              hostLabel={api.hostLabel}
+            />
+          ) : defaultFeedback?.error ? (
             <p className="settings-note error" role="alert">
               {defaultFeedback.error}
             </p>
@@ -525,6 +595,14 @@ export function ProfilesSection({
               </span>
             ),
             meta: officialMeta,
+            footer:
+              provider === "claude" && claudeLogin.active && claudeLogin.state.target === "row" ? (
+                <ClaudeOfficialLoginStatus
+                  login={claudeLogin}
+                  canOpenTerminal={!remoteDevice}
+                  hostLabel={api.hostLabel}
+                />
+              ) : undefined,
             body: official.leftover.length > 0 && (
               <small className="runtime-field-note warn">
                 {t("仍在生效，官方不一定认：{0}", { 0: official.leftover.join(t("、")) })}

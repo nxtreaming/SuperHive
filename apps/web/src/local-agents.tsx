@@ -79,6 +79,7 @@ import type {
   UpdateIncidentSettingsRequest,
   UpdateRuntimeCredentialsRequest,
   CreateRuntimeProfileRequest,
+  RuntimeLoginResponse,
   RuntimeProfiles,
   SwitchRuntimeProfileRequest,
   UpdateRuntimeProfileRequest,
@@ -459,6 +460,15 @@ export type LocalAgentsState = {
   ): Promise<RuntimeProfilesResult>;
   /** 在这台电脑上开终端运行登录命令 */
   openRuntimeLogin(provider: RuntimeCredentialProvider): Promise<void>;
+  /** 在这台电脑上后台启动浏览器登录（目前仅 Claude Code 官方订阅） */
+  startRuntimeLogin(
+    provider: RuntimeCredentialProvider,
+    options?: { reopen?: boolean },
+  ): Promise<RuntimeLoginResponse>;
+  /** 查询后台浏览器登录进度 */
+  runtimeLoginStatus(provider: RuntimeCredentialProvider): Promise<RuntimeLoginResponse>;
+  /** 取消正在进行的后台浏览器登录 */
+  cancelRuntimeLogin(provider: RuntimeCredentialProvider): Promise<RuntimeLoginResponse>;
   /** 本机：各 CLI 的全局 skills */
   runtimeSkills(provider: RuntimeCredentialProvider): Promise<RuntimeSkillsResult>;
   readRuntimeSkill(
@@ -1777,6 +1787,36 @@ export function useLocalAgents(
     },
     [request],
   );
+  const startRuntimeLogin = useCallback(
+    async (provider: RuntimeCredentialProvider, options?: { reopen?: boolean }) => {
+      const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
+        method: "POST",
+        cache: "no-store",
+        body: JSON.stringify(options ?? {}),
+      });
+      return localizeServerPayload((await response.json()) as RuntimeLoginResponse);
+    },
+    [request],
+  );
+  const runtimeLoginStatus = useCallback(
+    async (provider: RuntimeCredentialProvider) => {
+      const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
+        cache: "no-store",
+      });
+      return localizeServerPayload((await response.json()) as RuntimeLoginResponse);
+    },
+    [request],
+  );
+  const cancelRuntimeLogin = useCallback(
+    async (provider: RuntimeCredentialProvider) => {
+      const response = await request(`/api/local/runtime-config/${provider}/login-session`, {
+        method: "DELETE",
+        cache: "no-store",
+      });
+      return localizeServerPayload((await response.json()) as RuntimeLoginResponse);
+    },
+    [request],
+  );
   const skillsRequest = useCallback(
     async <T,>(path: string, init: RequestInit = {}) => {
       const response = await request(`/api/local/runtime-skills/${path}`, init);
@@ -2056,6 +2096,9 @@ export function useLocalAgents(
     switchRuntimeProfile,
     importCcSwitchProviders,
     openRuntimeLogin,
+    startRuntimeLogin,
+    runtimeLoginStatus,
+    cancelRuntimeLogin,
     runtimeSkills,
     readRuntimeSkill,
     toggleRuntimeSkill,

@@ -1868,6 +1868,22 @@ export const serverTexts = {
     zh: "没能打开终端，请自己在终端里运行：{command}",
     en: "Couldn't open a terminal; run this in a terminal yourself: {command}",
   },
+  "error.runtimeProfiles.loginFailed": {
+    zh: "没能在浏览器中完成登录，请重试或改用「在终端登录」。",
+    en: "Couldn't finish browser sign-in. Try again or sign in from a terminal.",
+  },
+  "error.runtimeProfiles.loginTimedOut": {
+    zh: "等待浏览器登录超时，请重新打开登录页，或改用「在终端登录」。",
+    en: "Timed out waiting for browser sign-in. Reopen the sign-in page or sign in from a terminal.",
+  },
+  "error.runtimeProfiles.loginCliMissing": {
+    zh: "没找到 {command} 命令，请先安装对应 CLI，或改用「在终端登录」。",
+    en: "Couldn't find the {command} command. Install the CLI first or sign in from a terminal.",
+  },
+  "error.runtimeProfiles.loginNotDetected": {
+    zh: "登录流程已结束，但还没检测到官方订阅登录态，请重试或改用「在终端登录」。",
+    en: "Sign-in finished, but no subscription session was detected. Try again or sign in from a terminal.",
+  },
   "runtimeProfiles.note.ccSwitchProxy": {
     zh: "cc-switch 正在用本机代理接管这个运行时，请先在 cc-switch 里关掉代理接管再切换",
     en: "cc-switch is routing this runtime through its local proxy; turn off proxy takeover in cc-switch before switching",

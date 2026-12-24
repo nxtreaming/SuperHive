@@ -319,7 +319,16 @@ export function AgentSettingsDialog({
     Partial<
       Pick<
         LocalAgentsState,
-        "directories" | "hostPlatform" | "mode" | "runtimeProfiles" | "updateRoomScope"
+        | "directories"
+        | "hostPlatform"
+        | "hostLabel"
+        | "mode"
+        | "runtimeProfiles"
+        | "updateRoomScope"
+        | "openRuntimeLogin"
+        | "startRuntimeLogin"
+        | "runtimeLoginStatus"
+        | "cancelRuntimeLogin"
       >
     >;
   onClose: () => void;

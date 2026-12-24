@@ -90,6 +90,7 @@ import type { AgentTunnelManager } from "./agent-tunnels.js";
 import { listDirectories, listDrives } from "./local-directories.js";
 import { renderImMessage, type ImMessage } from "./im/im-texts.js";
 import { openTerminal, openWithDefaultApp, revealInFolder } from "./open-terminal.js";
+import type { RuntimeLoginSpawner } from "./runtime-login.js";
 import { placeNamedCopy } from "./attachment-open.js";
 import type { LocalAgentSupervisor } from "./local-agents.js";
 import type { RuntimeCredentialStore } from "./runtime-credentials.js";
@@ -297,6 +298,9 @@ export type LocalRoomActions = {
   newAgentSession?: (roomId: string, agentName: string) => Promise<{ queued: boolean }>;
   /** 在这台电脑上开终端执行命令；测试里替换掉 */
   openTerminal?: (command: string) => Promise<void>;
+  spawnRuntimeLogin?: RuntimeLoginSpawner;
+  runtimeLoginTimeoutMs?: number;
+  runtimeLoginGraceMs?: number;
   /** 房间工作区（或它的 worktree）里一个文件的真实路径；路径校验与只读浏览接口相同 */
   workspaceFile?: (roomId: string, source: string, path: string) => Promise<string>;
   /** 房间绑定的工作区目录（桌面端选附件时用作对话框起始目录）；房间不存在时抛 HiveError，没绑定时为 undefined */
@@ -1044,6 +1048,13 @@ export function registerLocalAgentRoutes(
       ...(rooms.skillMarket ? { skillMarket: rooms.skillMarket } : {}),
       ...(rooms.runtimeProfiles ? { profiles: rooms.runtimeProfiles } : {}),
       ...(rooms.openTerminal ? { openTerminal: rooms.openTerminal } : {}),
+      ...(rooms.spawnRuntimeLogin ? { spawnRuntimeLogin: rooms.spawnRuntimeLogin } : {}),
+      ...(rooms.runtimeLoginTimeoutMs !== undefined
+        ? { runtimeLoginTimeoutMs: rooms.runtimeLoginTimeoutMs }
+        : {}),
+      ...(rooms.runtimeLoginGraceMs !== undefined
+        ? { runtimeLoginGraceMs: rooms.runtimeLoginGraceMs }
+        : {}),
       ...(rooms.mcpHealth ? { mcpHealth: rooms.mcpHealth } : {}),
       ...(rooms.telemetry ? { onMcpInstalled: () => rooms.telemetry!.feature("mcp_install") } : {}),
     });

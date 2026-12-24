@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { buildApp } from "./app.js";
 import { SecretBox } from "./im/secret-box.js";
 import type { SpawnAgent } from "./local-agents.js";
 import { RuntimeCredentialStore } from "./runtime-credentials.js";
+import type { RuntimeLoginChild, RuntimeLoginSpawner } from "./runtime-login.js";
 import { RuntimeProfileStore, type RuntimeProfileStoreOptions } from "./runtime-profiles.js";
 
 const GW_KEY = "sk-gateway-secret-0123456789";
@@ -504,7 +506,14 @@ describe("runtime profile routes", () => {
     close = undefined;
   });
 
-  async function setup() {
+  async function setup(
+    extra: {
+      spawnRuntimeLogin?: RuntimeLoginSpawner;
+      runtimeLoginTimeoutMs?: number;
+      runtimeLoginGraceMs?: number;
+      env?: Record<string, string | undefined>;
+    } = {},
+  ) {
     const { home, claudeDir, codexHome, settings, readJson } = fixture();
     writeFileSync(settings, JSON.stringify(CLAUDE_SETTINGS));
     const logs: string[] = [];
@@ -517,13 +526,20 @@ describe("runtime profile routes", () => {
       logger: { level: "info", stream: { write: (line: string) => void logs.push(line) } },
       runtimeCredentials: new RuntimeCredentialStore({
         home,
-        env: {},
+        env: extra.env ?? {},
         claudeDir,
         codexHome,
         claudeManagedSettings: path.join(home, "managed-settings.json"),
       }),
       runtimeProfileOptions: { keychainHas: async () => false, platform: "linux" },
       openTerminal,
+      ...(extra.spawnRuntimeLogin ? { spawnRuntimeLogin: extra.spawnRuntimeLogin } : {}),
+      ...(extra.runtimeLoginTimeoutMs !== undefined
+        ? { runtimeLoginTimeoutMs: extra.runtimeLoginTimeoutMs }
+        : {}),
+      ...(extra.runtimeLoginGraceMs !== undefined
+        ? { runtimeLoginGraceMs: extra.runtimeLoginGraceMs }
+        : {}),
       localAgents: {
         cli: { command: "/usr/bin/node", args: ["cli.js"] },
         serverUrl: "http://127.0.0.1:8787",
@@ -539,6 +555,7 @@ describe("runtime profile routes", () => {
     };
     return {
       app,
+      home,
       owner: { "x-hive-owner": session.ownerToken },
       logs,
       openTerminal,
@@ -674,5 +691,173 @@ describe("runtime profile routes", () => {
       payload: { profileId: "nope" },
     });
     expect(missing.statusCode).toBe(404);
+  });
+
+  it("runs claude auth login in the background, detects completion, supports reopen/cancel/timeout and blocks remote devices", async () => {
+    class FakeChild extends EventEmitter implements RuntimeLoginChild {
+      killed: Array<NodeJS.Signals | number | undefined> = [];
+      kill(signal?: NodeJS.Signals | number) {
+        this.killed.push(signal);
+        return true;
+      }
+    }
+    const spawned: Array<{
+      spec: Parameters<RuntimeLoginSpawner>[0];
+      child: FakeChild;
+    }> = [];
+    const spawnRuntimeLogin = vi.fn<RuntimeLoginSpawner>((spec) => {
+      const child = new FakeChild();
+      spawned.push({ spec, child });
+      return child;
+    });
+
+    const { app, home, owner, listModels } = await setup({
+      spawnRuntimeLogin,
+      runtimeLoginTimeoutMs: 80,
+      runtimeLoginGraceMs: 0,
+      env: { ANTHROPIC_BASE_URL: "https://gw.example.com", ANTHROPIC_AUTH_TOKEN: GW_KEY },
+    });
+    const base = "/api/local/runtime-config/claude";
+    const claudeJson = path.join(home, ".claude.json");
+
+    // 先缓存一次模型列表，登录成功后应作废缓存
+    await app.inject({ method: "GET", url: `${base}/models`, headers: owner });
+    expect(listModels).toHaveBeenCalledTimes(1);
+
+    // 初始 idle
+    const initial = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().session.state).toBe("idle");
+
+    // 非 claude 不支持后台登录会话
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/runtime-config/codex/login-session",
+          headers: owner,
+          payload: {},
+        })
+      ).statusCode,
+    ).toBe(400);
+
+    // 启动后台登录，且环境清理掉终端导出的网关变量
+    const started = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: {},
+    });
+    expect(started.statusCode).toBe(200);
+    expect(started.json().session.state).toBe("pending");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(1);
+    expect(spawned[0]!.spec.args.slice(-2)).toEqual(["auth", "login"]);
+    expect(spawned[0]!.spec.env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(spawned[0]!.spec.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+
+    // 幂等复用：不带 reopen 不会再起一个进程
+    const dup = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: {},
+    });
+    expect(dup.json().session.state).toBe("pending");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(1);
+
+    // 重新打开：停掉旧进程，新起一个
+    const reopened = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: { reopen: true },
+    });
+    expect(reopened.json().session.state).toBe("pending");
+    expect(spawned[0]!.child.killed).toContain("SIGTERM");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(2);
+
+    // 取消登录
+    const cancelled = await app.inject({
+      method: "DELETE",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(cancelled.json().session.state).toBe("cancelled");
+    expect(spawned[1]!.child.killed).toContain("SIGTERM");
+
+    // 退出码非 0 -> failed
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    spawned[2]!.child.emit("exit", 1, null);
+    const failed = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(failed.json().session.state).toBe("failed");
+    expect(failed.json().session.errorText.key).toBe("error.runtimeProfiles.loginFailed");
+
+    // 退出码 0 但没检测到凭据 -> failed (loginNotDetected)
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    spawned[3]!.child.emit("exit", 0, null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const missingCreds = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(missingCreds.json().session.state).toBe("failed");
+    expect(missingCreds.json().session.errorText.key).toBe(
+      "error.runtimeProfiles.loginNotDetected",
+    );
+
+    // 超时 -> timed_out 并停掉进程
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const timedOut = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(timedOut.json().session.state).toBe("timed_out");
+    expect(spawned[4]!.child.killed).toContain("SIGTERM");
+
+    // 非本机访问拒绝
+    const remote = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      remoteAddress: "10.0.0.20",
+      payload: {},
+    });
+    expect(remote.statusCode).toBe(403);
+
+    // 正常完成：写好 oauthAccount 并退出 0 -> succeeded 且返回最新 profiles、清模型缓存
+    await app.inject({ method: "POST", url: `${base}/login-session`, headers: owner, payload: {} });
+    writeFileSync(claudeJson, JSON.stringify({ oauthAccount: { accountUuid: "acc-1" } }));
+    spawned[5]!.child.emit("exit", 0, null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const done = await app.inject({
+      method: "GET",
+      url: `${base}/login-session`,
+      headers: owner,
+    });
+    expect(done.json().session.state).toBe("succeeded");
+    expect(done.json().profiles.official.login).toBe("yes");
+    await app.inject({ method: "GET", url: `${base}/models`, headers: owner });
+    expect(listModels).toHaveBeenCalledTimes(2);
+
+    // 已登录时再 POST：直接返回 succeeded，不再起子进程
+    const already = await app.inject({
+      method: "POST",
+      url: `${base}/login-session`,
+      headers: owner,
+      payload: {},
+    });
+    expect(already.json().session.state).toBe("succeeded");
+    expect(already.json().profiles.official.login).toBe("yes");
+    expect(spawnRuntimeLogin).toHaveBeenCalledTimes(6);
   });
 });

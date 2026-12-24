@@ -672,6 +672,61 @@ describe("LocalLaunch 一次接入多个", () => {
     ]);
   });
 
+  it("starts browser login from the launch picker and selects official subscription once signed in", async () => {
+    const { local } = makeLocal();
+    const signedOut = {
+      provider: "claude" as const,
+      hiveDefault: "cli",
+      official: {
+        active: false,
+        login: "no" as const,
+        loginCommand: "claude auth login",
+        leftover: [],
+      },
+      profiles: [],
+      unsaved: false,
+      ccSwitch: null,
+    };
+    const signedIn = {
+      ...signedOut,
+      official: { ...signedOut.official, login: "yes" as const },
+    };
+    local.runtimeProfiles = vi.fn(async () => ({
+      profiles: signedOut,
+    })) as unknown as LocalAgentsState["runtimeProfiles"];
+    local.startRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "succeeded" as const, id: "s1" },
+      profiles: signedIn,
+    })) as unknown as LocalAgentsState["startRuntimeLogin"];
+    local.runtimeLoginStatus = vi.fn() as unknown as LocalAgentsState["runtimeLoginStatus"];
+    local.cancelRuntimeLogin = vi.fn() as unknown as LocalAgentsState["cancelRuntimeLogin"];
+    local.openRuntimeLogin = vi.fn(
+      async () => undefined,
+    ) as unknown as LocalAgentsState["openRuntimeLogin"];
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+      >
+        {null}
+      </LocalLaunch>,
+    );
+    const picker = await screen.findByRole("combobox", { name: "使用配置" });
+    fireEvent.click(picker);
+    const option = await screen.findByRole("option", { name: /官方订阅/ });
+    expect(option.getAttribute("aria-disabled")).toBeNull();
+    expect(option.textContent).toContain("未登录，选中后登录");
+    fireEvent.click(option);
+    await vi.waitFor(() =>
+      expect(local.startRuntimeLogin).toHaveBeenCalledWith("claude", undefined),
+    );
+    await vi.waitFor(() => expect(picker.textContent).toContain("官方订阅"));
+    expect(screen.getByRole("button", { name: /在本机启动/ })).toHaveProperty("disabled", false);
+  });
+
   async function failSecondLaunch() {
     const { local, create } = makeLocal();
     const memory: { current: LaunchMemory | null } = { current: null };

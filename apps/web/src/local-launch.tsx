@@ -34,12 +34,15 @@ import { workspaceLacksSandbox, noSandboxNote } from "./member-sandbox";
 import { McpChecklist } from "./agent-settings-dialog";
 import { agentBatchNames, agentNameProblem } from "./agent-name";
 import {
+  ClaudeOfficialLoginStatus,
   needsClaudeLogin,
   ProfileError,
   ProfilePicker,
   HiveToolsPicker,
   profileLabel,
+  useClaudeOfficialLogin,
   useProfiles,
+  type ClaudeOfficialLoginController,
 } from "./agent-profile";
 import { accessDescription, RuntimeAccessNote } from "./access-selector";
 import { DocsLink } from "./docs-link";
@@ -274,10 +277,15 @@ function DraftFields({
   local,
   provider,
   profileState,
+  claudeLogin,
+  loginActiveForDraft,
+  onStartClaudeLogin,
+  onOpenTerminalLogin,
   edit,
   showIdentity,
   rejoin,
   problem,
+  loginProblem,
   invalidName,
   cwd,
   busy,
@@ -286,22 +294,36 @@ function DraftFields({
   local: LocalAgentsState;
   provider: LocalAgentProvider;
   profileState: ReturnType<typeof useProfiles>;
+  claudeLogin: ClaudeOfficialLoginController;
+  loginActiveForDraft: boolean;
+  onStartClaudeLogin: (profileId: string) => void;
+  onOpenTerminalLogin: (profileId: string) => void;
   edit: (patch: Partial<Draft>) => void;
   showIdentity: boolean;
   rejoin: boolean;
   problem: string | undefined;
+  loginProblem: boolean;
   invalidName: boolean;
   cwd: string;
   busy: boolean;
 }) {
   const id = useId();
-  const { profiles, loading, error } = profileState;
+  const { profiles, loading, error, reload } = profileState;
+  const remoteDevice = local.mode === "device";
   const writableOnly = !supportsReadOnlyAccess(provider);
   const choices = agentAccessOptions.filter((item) => !writableOnly || item.id !== "read-only");
   const access = draft.access;
   const workingDir = !access || access === "read-only" ? undefined : cwd.trim() || undefined;
   const scope = modelScope(provider, draft, profiles, cwd);
   const profileId = profiles?.hiveDefault ? draft.profileId : undefined;
+  const currentNeedsLogin = Boolean(
+    profiles?.hiveDefault && needsClaudeLogin(profiles, draft.profileId),
+  );
+  const canBrowserLogin = typeof local.startRuntimeLogin === "function";
+  const canTerminalLogin = typeof local.openRuntimeLogin === "function";
+  const showInlineLoginCard =
+    provider === "claude" &&
+    (loginActiveForDraft || (currentNeedsLogin && (remoteDevice || canBrowserLogin)));
   return (
     <div className="launch-editor">
       <div className="launch-fields">
@@ -347,8 +369,16 @@ function DraftFields({
             google={isGoogleAgent(provider)}
             data={profiles}
             value={draft.profileId}
-            disabled={loading}
-            onChange={(profileId) => edit({ profileId, model: "", modelReset: false })}
+            disabled={loading || claudeLogin.busy}
+            remoteDevice={remoteDevice}
+            onChange={(profileId) => {
+              if (profiles && needsClaudeLogin(profiles, profileId)) {
+                onStartClaudeLogin(profileId);
+                return;
+              }
+              if (claudeLogin.active) claudeLogin.cancel();
+              edit({ profileId, model: "", modelReset: false });
+            }}
           />
         )}
         {isGoogleAgent(provider) && (loading || profiles?.hiveDefault) && (
@@ -369,7 +399,59 @@ function DraftFields({
           onChange={(model) => edit({ model, modelScope: scope, modelReset: false })}
         />
       </div>
-      {problem && (
+      {loginActiveForDraft ? (
+        <ClaudeOfficialLoginStatus
+          login={claudeLogin}
+          canOpenTerminal={canTerminalLogin && !remoteDevice}
+          hostLabel={local.hostLabel}
+        />
+      ) : (
+        provider === "claude" &&
+        currentNeedsLogin &&
+        (remoteDevice ? (
+          <div className="claude-login-status warn" role="alert">
+            <div className="claude-login-status-text">
+              <Icon name="info" size={16} />
+              <span>
+                {t("请在 {0} 上登录官方订阅，因为登录页只会在那台电脑上打开。", {
+                  0: local.hostLabel ?? t("运行 Hive 的电脑"),
+                })}
+              </span>
+            </div>
+            <div className="claude-login-status-actions">
+              <Button size="sm" variant="ghost" onClick={reload}>
+                {t("检查登录状态")}
+              </Button>
+            </div>
+          </div>
+        ) : canBrowserLogin ? (
+          <div className="claude-login-status warn" role="alert">
+            <div className="claude-login-status-text">
+              <Icon name="alert" size={16} />
+              <span>{t("官方订阅还没登录，登录完成后即可启动。")}</span>
+            </div>
+            <div className="claude-login-status-actions">
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => onStartClaudeLogin(draft.profileId)}
+              >
+                {t("立即登录")}
+              </Button>
+              {canTerminalLogin && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => onOpenTerminalLogin(draft.profileId)}
+                >
+                  {t("在终端登录")}
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : null)
+      )}
+      {problem && !(loginProblem && showInlineLoginCard) && (
         <p
           id={id + "-problem"}
           className={!access && !invalidName ? "openclaw-access-note" : "local-agent-error"}
@@ -677,7 +759,16 @@ function LaunchForm({
   const [removed, setRemoved] = useState<{ row: Draft; at: number }>();
   const [defaultDir, setDefaultDir] = useState("");
   const profileState = useProfiles(provider, local);
-  const { profiles, error: profileError, loading: profileLoading, reload } = profileState;
+  const {
+    profiles,
+    error: profileError,
+    loading: profileLoading,
+    reload,
+    setProfiles,
+  } = profileState;
+  const [loginDraft, setLoginDraft] = useState<{ draftId: number; profileId: string }>();
+  const loginDraftRef = useRef(loginDraft);
+  loginDraftRef.current = loginDraft;
   const cwdOf = (d: Draft) => d.cwd ?? defaultDir;
   // 目录、权限和跟随的默认配置都可能换掉模型来源。折叠行和恢复的草稿也须在提交前同步检查。
   const checkModel = (d: Draft): Draft => {
@@ -687,6 +778,21 @@ function LaunchForm({
       ? d
       : { ...d, model: "", modelReset: true };
   };
+  const claudeLogin = useClaudeOfficialLogin({
+    api: local,
+    onProfilesUpdate: setProfiles,
+    onLoggedIn: (targetProfileId) => {
+      const pending = loginDraftRef.current;
+      setLoginDraft(undefined);
+      const profileId = targetProfileId ?? pending?.profileId;
+      if (!pending || !profileId) return;
+      setRows((current) =>
+        current.map((d) =>
+          d.id === pending.draftId ? { ...d, profileId, model: "", modelReset: false } : d,
+        ),
+      );
+    },
+  });
   const drafts = rows.map(checkModel);
   const form = useRef<HTMLFormElement>(null);
   const nextId = useRef(Math.max(0, ...drafts.map((d) => d.id)) + 1);
@@ -828,6 +934,7 @@ function LaunchForm({
       return t("这批 Agent 中有重名，请换个名称。");
     return undefined;
   });
+  const loginRequiredText = t("请先在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅。");
   const problems = drafts.map((d, i) => {
     if (nameProblems[i]) return nameProblems[i];
     if (!d.access) return t("这个运行时不支持只读限制，请明确选择权限。");
@@ -840,8 +947,7 @@ function LaunchForm({
       ((id && id !== "cli") || d.hiveTools === "compact")
     )
       return t("配置已失效");
-    if (profiles?.hiveDefault && needsClaudeLogin(profiles, d.profileId))
-      return t("请先在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅。");
+    if (profiles?.hiveDefault && needsClaudeLogin(profiles, d.profileId)) return loginRequiredText;
     if (
       id &&
       id !== "cli" &&
@@ -1122,11 +1228,22 @@ function LaunchForm({
                 local={local}
                 provider={provider}
                 profileState={profileState}
+                claudeLogin={claudeLogin}
+                loginActiveForDraft={claudeLogin.active && loginDraft?.draftId === draft.id}
+                onStartClaudeLogin={(nextProfileId) => {
+                  setLoginDraft({ draftId: draft.id, profileId: nextProfileId });
+                  void claudeLogin.start(nextProfileId);
+                }}
+                onOpenTerminalLogin={(nextProfileId) => {
+                  setLoginDraft({ draftId: draft.id, profileId: nextProfileId });
+                  void claudeLogin.openTerminal(nextProfileId);
+                }}
                 cwd={cwdOf(draft)}
                 showIdentity={!!identity && agentJoinsRoom(draft.roomScope, identity.roomId)}
                 rejoin={!!rejoin}
                 busy={submitting}
                 problem={problems[i]}
+                loginProblem={problems[i] === loginRequiredText}
                 invalidName={!!nameProblems[i]}
                 edit={(patch) => edit(draft, patch)}
               />

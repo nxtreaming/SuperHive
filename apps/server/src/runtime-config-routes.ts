@@ -26,6 +26,7 @@ import {
   createRuntimeProfileRequestSchema,
   runtimeProfileIdSchema,
   importCcSwitchProvidersRequestSchema,
+  startRuntimeLoginRequestSchema,
   switchRuntimeProfileRequestSchema,
   updateRuntimeProfileRequestSchema,
   verifyRuntimeMcpRequestSchema,
@@ -65,6 +66,7 @@ import { SkillInstallPlans, SkillMarket } from "./skill-market.js";
 
 import { errorText, hiveErrorBody } from "./texts.js";
 import { openTerminal } from "./open-terminal.js";
+import { RuntimeLoginManager, type RuntimeLoginSpawner } from "./runtime-login.js";
 
 /**
  * Agent CLI 配置面板的接口：只给房主（本机或房主凭据登录的设备，和运行时地址与密钥一样），
@@ -114,6 +116,12 @@ export function registerRuntimeConfigRoutes(
     profiles?: RuntimeProfileStore;
     /** 在终端里运行登录命令（复用「在终端打开会话」）；测试注入 */
     openTerminal?: (command: string) => Promise<void>;
+    /** 在后台启动官方订阅登录进程（默认 spawn `claude auth login`）；测试注入 */
+    spawnRuntimeLogin?: RuntimeLoginSpawner;
+    /** 后台浏览器登录超时时间（毫秒）；测试注入 */
+    runtimeLoginTimeoutMs?: number;
+    /** 进程未退出但检测到登录态的宽限时间（毫秒）；测试注入 */
+    runtimeLoginGraceMs?: number;
     /** MCP 测试结果存在哪（Server 的小设置）；不给就只记在内存里 */
     mcpHealth?: McpHealthPersistence;
     /** 装上了一个 MCP（匿名使用统计记「第一次用到」） */
@@ -365,6 +373,28 @@ export function registerRuntimeConfigRoutes(
   /* ---------- 多套供应商与官方订阅：key 只在 Server 里，列表打码，审计只记哪一套 ---------- */
 
   const profileStore = options.profiles;
+  const loginManager = profileStore
+    ? new RuntimeLoginManager({
+        prepare: (provider) => supervisor.runtimeLoginLaunch(provider),
+        checkLogin: (provider) => profileStore.loginStatus(provider),
+        ...(options.spawnRuntimeLogin ? { spawn: options.spawnRuntimeLogin } : {}),
+        ...(options.runtimeLoginTimeoutMs !== undefined
+          ? { timeoutMs: options.runtimeLoginTimeoutMs }
+          : {}),
+        ...(options.runtimeLoginGraceMs !== undefined
+          ? { graceMs: options.runtimeLoginGraceMs }
+          : {}),
+        onSucceeded: (provider) => {
+          supervisor.forgetModels(provider);
+        },
+        now,
+      })
+    : undefined;
+  if (loginManager) {
+    app.addHook("onClose", async () => {
+      loginManager.dispose();
+    });
+  }
   const profilesResult = async (
     store: RuntimeConfigStore,
     profiles: RuntimeProfileStore,
@@ -567,6 +597,59 @@ export function registerRuntimeConfigRoutes(
       }
       audit(request, "login", ok.provider, [command]);
       return { ok: true };
+    },
+  );
+
+  /**
+   * 后台直接运行 `claude auth login` 打开浏览器登录（仅限 Server 所在电脑）：
+   * 已有进行中的登录时默认复用，传 reopen=true 时重启一次重新打开登录页；
+   * 已登录或登录完成后附带最新 profiles，界面可直接接着走原来的切换确认。
+   */
+  app.post<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/login-session",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok || !loginManager) return reply;
+      if (ok.provider !== "claude") return badRequest(reply);
+      const body = startRuntimeLoginRequestSchema.safeParse(request.body ?? {});
+      if (!body.success) return badRequest(reply);
+      const session = await loginManager.start("claude", body.data);
+      audit(request, "login", ok.provider, [body.data.reopen ? "browser:reopen" : "browser"]);
+      void reply.header("Cache-Control", "no-store");
+      return {
+        session,
+        ...(session.state === "succeeded" ? { profiles: await ok.profiles.list(ok.provider) } : {}),
+      };
+    },
+  );
+
+  app.get<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/login-session",
+    async (request, reply) => {
+      const ok = beginProfiles(request, reply);
+      if (!ok || !loginManager) return reply;
+      if (ok.provider !== "claude") return badRequest(reply);
+      const session = await loginManager.status("claude");
+      void reply.header("Cache-Control", "no-store");
+      return {
+        session,
+        ...(session.state === "succeeded" ? { profiles: await ok.profiles.list(ok.provider) } : {}),
+      };
+    },
+  );
+
+  app.delete<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/login-session",
+    async (request, reply) => {
+      if (!authorizeHere(request, reply)) return reply;
+      const ok = beginProfiles(request, reply);
+      if (!ok || !loginManager) return reply;
+      if (ok.provider !== "claude") return badRequest(reply);
+      const session = loginManager.cancel("claude");
+      audit(request, "login", ok.provider, ["browser:cancel"]);
+      void reply.header("Cache-Control", "no-store");
+      return { session };
     },
   );
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import type {
@@ -131,12 +131,41 @@ describe("AgentSettingsDialog", () => {
     },
   );
 
-  it("blocks a signed-out subscription through both options and drops the previous model after a profile switch", async () => {
+  it("starts browser login for a signed-out subscription, auto-continues switching after login, and drops the previous model", async () => {
+    let signedIn = false;
+    const startRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+    }));
+    const runtimeLoginStatus = vi.fn(async () =>
+      signedIn
+        ? {
+            session: { provider: "claude" as const, state: "succeeded" as const, id: "s1" },
+            profiles: {
+              provider: "claude" as const,
+              hiveDefault: "official",
+              official: {
+                active: false,
+                login: "yes" as const,
+                loginCommand: "claude auth login",
+                leftover: [],
+              },
+              profiles: [],
+              unsaved: false,
+              ccSwitch: null,
+            },
+          }
+        : { session: { provider: "claude" as const, state: "pending" as const, id: "s1" } },
+    );
+    const cancelRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "cancelled" as const, id: "s1" },
+    }));
+    const openRuntimeLogin = vi.fn(async () => undefined);
     const local = {
       mcpServers: async () => listed,
       updateSettings: vi.fn(async () => agent),
       act: async () => undefined,
       canManage: true,
+      mode: "local" as const,
       logs: async () => [],
       remove: async () => undefined,
       rename: async (_id: string, name: string) => ({ ...agent, name }),
@@ -145,10 +174,21 @@ describe("AgentSettingsDialog", () => {
         profiles: {
           provider: "claude",
           hiveDefault: "official",
-          official: { login: "no" },
+          official: {
+            active: false,
+            login: signedIn ? "yes" : "no",
+            loginCommand: "claude auth login",
+            leftover: [],
+          },
           profiles: [],
+          unsaved: false,
+          ccSwitch: null,
         },
       }),
+      startRuntimeLogin,
+      runtimeLoginStatus,
+      cancelRuntimeLogin,
+      openRuntimeLogin,
     } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
     const renderAgent = (props: Partial<LocalAgent>) => (
       <AgentSettingsDialog agent={{ ...agent, ...props }} local={local} onClose={vi.fn()} />
@@ -162,13 +202,53 @@ describe("AgentSettingsDialog", () => {
     const options = await screen.findAllByRole("option", { name: /官方订阅/ });
     expect(options).toHaveLength(2);
     for (const option of options) {
-      expect(option.getAttribute("aria-disabled")).toBe("true");
-      expect(option.textContent).toContain("未登录");
-      fireEvent.click(option);
+      expect(option.getAttribute("aria-disabled")).toBeNull();
+      expect(option.textContent).toContain("未登录，选中后登录");
     }
+
+    // 选中官方订阅：触发后台浏览器登录，原处显示等待与重新打开/取消/在终端登录
+    fireEvent.click(options[1]!);
+    expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+    expect(startRuntimeLogin).toHaveBeenCalledWith("claude", undefined);
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(local.updateSettings).not.toHaveBeenCalled();
-    fireEvent.keyDown(select, { key: "Escape" });
+
+    // 重新打开与取消
+    fireEvent.click(screen.getByRole("button", { name: "重新打开" }));
+    await waitFor(() => expect(startRuntimeLogin).toHaveBeenCalledWith("claude", { reopen: true }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(cancelRuntimeLogin).toHaveBeenCalledWith("claude");
+    expect(screen.queryByText("等你在浏览器里登录…")).toBeNull();
+
+    // 再次选中并模拟登录完成（首次 POST 立即识别为已登录）：自动弹出原切换确认
+    signedIn = true;
+    startRuntimeLogin.mockResolvedValueOnce({
+      session: { provider: "claude", state: "succeeded", id: "s2" },
+      profiles: {
+        provider: "claude",
+        hiveDefault: "official",
+        official: {
+          active: false,
+          login: "yes",
+          loginCommand: "claude auth login",
+          leftover: [],
+        },
+        profiles: [],
+        unsaved: false,
+        ccSwitch: null,
+      },
+    } as never);
+    fireEvent.click(select);
+    const freshOptions = await screen.findAllByRole("option", { name: /官方订阅/ });
+    fireEvent.click(freshOptions[1]!);
+    await screen.findByRole("alertdialog", { name: /切换到「官方订阅」/ });
+    fireEvent.click(screen.getByRole("button", { name: "切换配置" }));
+    await waitFor(() =>
+      expect(local.updateSettings).toHaveBeenCalledWith(agent.id, { profileId: "official" }),
+    );
+
+    // 切到未登录的默认官方订阅时，丢弃旧模型并给出登录入口
+    signedIn = false;
     view.rerender(
       renderAgent({ profileId: "default", resolvedProfileId: "official", model: null }),
     );
@@ -176,7 +256,160 @@ describe("AgentSettingsDialog", () => {
       expect(screen.getByRole("combobox", { name: "模型" }).textContent).toContain("运行时默认"),
     );
     expect(screen.queryByDisplayValue("company-only")).toBeNull();
-    expect((await screen.findByRole("alert")).textContent).toContain("登录官方订阅");
+  });
+
+  it("falls back to terminal login on timeout and guides remote devices to sign in on the host computer", async () => {
+    const startRuntimeLogin = vi.fn(async () => ({
+      session: {
+        provider: "claude" as const,
+        state: "timed_out" as const,
+        error: "等待浏览器登录超时，请重新打开登录页，或改用「在终端登录」。",
+      },
+    }));
+    const openRuntimeLogin = vi.fn(async () => undefined);
+    const local = {
+      mcpServers: async () => listed,
+      updateSettings: vi.fn(async () => agent),
+      act: async () => undefined,
+      canManage: true,
+      mode: "local" as const,
+      logs: async () => [],
+      remove: async () => undefined,
+      rename: async (_id: string, name: string) => ({ ...agent, name }),
+      models: async () => modelList,
+      runtimeProfiles: async () => ({
+        profiles: {
+          provider: "claude",
+          hiveDefault: "cli",
+          official: {
+            active: false,
+            login: "no",
+            loginCommand: "claude auth login",
+            leftover: [],
+          },
+          profiles: [],
+          unsaved: false,
+          ccSwitch: null,
+        },
+      }),
+      startRuntimeLogin,
+      runtimeLoginStatus: vi.fn(),
+      cancelRuntimeLogin: vi.fn(async () => ({
+        session: { provider: "claude", state: "cancelled" },
+      })),
+      openRuntimeLogin,
+    } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+    const view = render(
+      <AgentSettingsDialog
+        agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+        local={local}
+        onClose={vi.fn()}
+      />,
+    );
+    const select = await screen.findByRole("combobox", { name: "使用配置" });
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("超时");
+    fireEvent.click(screen.getByRole("button", { name: "在终端登录" }));
+    await waitFor(() => expect(openRuntimeLogin).toHaveBeenCalledWith("claude"));
+    expect(await screen.findByText(/已打开终端/)).toBeTruthy();
+
+    // 远端设备：不调用本机登录，提示去运行 Hive 的电脑登录
+    view.unmount();
+    startRuntimeLogin.mockClear();
+    render(
+      <AgentSettingsDialog
+        agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+        local={{ ...local, mode: "device", hostLabel: "Mac mini" }}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("combobox", { name: "使用配置" }));
+    fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+    expect(startRuntimeLogin).not.toHaveBeenCalled();
+    expect(await screen.findByText(/请在 Mac mini 上登录官方订阅/)).toBeTruthy();
+  });
+
+  it("polls pending browser login until succeeded and automatically continues switching", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let pollCount = 0;
+      const startRuntimeLogin = vi.fn(async () => ({
+        session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+      }));
+      const runtimeLoginStatus = vi.fn(async () => {
+        pollCount += 1;
+        if (pollCount < 2) {
+          return { session: { provider: "claude" as const, state: "pending" as const, id: "s1" } };
+        }
+        return {
+          session: { provider: "claude" as const, state: "succeeded" as const, id: "s1" },
+          profiles: {
+            provider: "claude" as const,
+            hiveDefault: "cli",
+            official: {
+              active: false,
+              login: "yes" as const,
+              loginCommand: "claude auth login",
+              leftover: [],
+            },
+            profiles: [],
+            unsaved: false,
+            ccSwitch: null,
+          },
+        };
+      });
+      const local = {
+        mcpServers: async () => listed,
+        updateSettings: vi.fn(async () => agent),
+        act: async () => undefined,
+        canManage: true,
+        mode: "local" as const,
+        logs: async () => [],
+        remove: async () => undefined,
+        rename: async (_id: string, name: string) => ({ ...agent, name }),
+        models: async () => modelList,
+        runtimeProfiles: async () => ({
+          profiles: {
+            provider: "claude",
+            hiveDefault: "cli",
+            official: {
+              active: false,
+              login: "no",
+              loginCommand: "claude auth login",
+              leftover: [],
+            },
+            profiles: [],
+            unsaved: false,
+            ccSwitch: null,
+          },
+        }),
+        startRuntimeLogin,
+        runtimeLoginStatus,
+        cancelRuntimeLogin: vi.fn(),
+        openRuntimeLogin: vi.fn(),
+      } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+      render(
+        <AgentSettingsDialog
+          agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+          local={local}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("combobox", { name: "使用配置" }));
+      fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+      expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_600);
+      });
+      await screen.findByRole("alertdialog", { name: /切换到「官方订阅」/ });
+      fireEvent.click(screen.getByRole("button", { name: "切换配置" }));
+      await waitFor(() =>
+        expect(local.updateSettings).toHaveBeenCalledWith(agent.id, { profileId: "official" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("picks an avatar from the popover next to the name, shows what auto would use, and rolls back a failed save", async () => {
