@@ -230,7 +230,7 @@ hive skill search pdf
   - Codex 只动 `config.toml` 顶层的 `model_provider` 和对应 `[model_providers.<id>]` 的 `base_url`、`experimental_bearer_token`。切到官方就删掉 `model_provider`，回到内置 OpenAI；`auth.json` 不碰。
   - 其它运行时改当前 provider 条目的地址和 key。
 - **生效**：Claude Code、Copilot 下一轮就用新的，其它运行时按提示重启 Agent。
-- **官方订阅还没登录**：列表里标「未登录」，点「在终端登录」会在 Server 所在电脑上开一个终端运行 `claude auth login` 或 `codex login`（所以只能在那台电脑上点），登录在终端里由你完成，Hive 不碰账号密码。切到官方后仍在生效、官方未必认的设置（如 `ANTHROPIC_MODEL`、Codex 的 `model`）会列出来，在下面的「模型」里改。
+- **官方订阅还没登录**：列表里标「未登录」。Claude Code 选中「官方订阅」后会直接在 Server 所在电脑的后台运行 `claude auth login` 打开浏览器登录，登完自动识别并继续切换，浏览器没打开或超时可退回「在终端登录」；Codex 点「在终端登录」会在 Server 所在电脑上开一个终端运行 `codex login`（登录页与终端都在 Server 所在电脑上打开，登录由你完成，Hive 不碰账号密码）。切到官方后仍在生效、官方未必认的设置（如 `ANTHROPIC_MODEL`、Codex 的 `model`）会列出来，在下面的「模型」里改。
 - **原配置不会丢**：CLI 现在的地址和 key 不属于任何一套时，切走前自动存成一套，标「原配置」。
 - **key 的保存**：存在 Server 数据库里，用本机密钥加密（和飞书 App Secret 同一把）。列表只显示打码后的值，审计日志只记切到了哪一套。
 - **和 cc-switch 共存**：检测到 cc-switch（`~/.cc-switch/cc-switch.db`）也在管 Claude Code 或 Codex 时，会列出它存的供应商，可以一键导入。Hive 只读它的数据，不写它的任何文件。

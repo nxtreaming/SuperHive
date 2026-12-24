@@ -908,6 +908,10 @@ function LaunchForm({
   const remove = (row: Draft, at: number) => {
     const remaining = drafts.filter((d) => d.id !== row.id);
     if (!remaining.length) return;
+    if (loginDraftRef.current?.draftId === row.id) {
+      setLoginDraft(undefined);
+      claudeLogin.cancel();
+    }
     const next = remaining[Math.min(at, remaining.length - 1)]!;
     focusRow.current = next.id;
     if (!at) syncFirst(next);

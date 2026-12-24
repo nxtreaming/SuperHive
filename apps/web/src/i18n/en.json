@@ -88,6 +88,7 @@
   "重新打开": "Reopen",
   "正在打开终端…": "Opening terminal…",
   "已打开终端，完成登录后会自动继续。": "Terminal opened. This will continue automatically once you sign in.",
+  "自动检测已暂停，在终端完成登录后点「检查登录状态」即可。": "Automatic check paused. After signing in in the terminal, click Check sign-in status.",
   "检查登录状态": "Check sign-in status",
   "还没检测到已登录的官方订阅，完成登录后再点一次。": "No signed-in subscription detected yet. Finish signing in and try again.",
   "请在 {0} 上登录官方订阅，因为登录页只会在那台电脑上打开。": "Sign in to your official subscription on {0}, because the sign-in page opens on that computer.",

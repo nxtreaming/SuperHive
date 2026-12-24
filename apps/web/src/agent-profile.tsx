@@ -25,6 +25,7 @@ type ProfileApi = Partial<Pick<LocalAgentsState, "runtimeProfiles">>;
 
 const LOGIN_POLL_MS = 1_200;
 const TERMINAL_POLL_MS = 2_000;
+const TERMINAL_POLL_MAX_MS = 180_000;
 
 export function useProfiles(provider: string, local: ProfileApi) {
   const [profiles, setProfiles] = useState<RuntimeProfiles>();
@@ -136,22 +137,28 @@ export function useClaudeOfficialLogin({
     };
   }, []);
 
-  const finishSuccess = useCallback(async (target: string | undefined, fresh?: RuntimeProfiles) => {
-    let resolved = fresh;
-    if (!resolved && apiRef.current.runtimeProfiles) {
-      try {
-        resolved = (await apiRef.current.runtimeProfiles("claude")).profiles;
-      } catch {
-        // 下面交由调用方或提示重试
+  const finishSuccess = useCallback(
+    async (attempt: number, target: string | undefined, fresh?: RuntimeProfiles) => {
+      // 同步推进 attemptRef，避免手动「检查登录状态」与自动轮询并发完成时重复回调、叠出两个确认框
+      if (attempt !== attemptRef.current) return;
+      attemptRef.current += 1;
+      let resolved = fresh;
+      if (!resolved && apiRef.current.runtimeProfiles) {
+        try {
+          resolved = (await apiRef.current.runtimeProfiles("claude")).profiles;
+        } catch {
+          // 下面交由调用方或提示重试
+        }
       }
-    }
-    if (!mountedRef.current) return;
-    setState({ phase: "idle" });
-    if (resolved) {
-      callbacksRef.current.onProfilesUpdate?.(resolved);
-      callbacksRef.current.onLoggedIn?.(target, resolved);
-    }
-  }, []);
+      if (!mountedRef.current) return;
+      setState({ phase: "idle" });
+      if (resolved) {
+        callbacksRef.current.onProfilesUpdate?.(resolved);
+        callbacksRef.current.onLoggedIn?.(target, resolved);
+      }
+    },
+    [],
+  );
 
   const openTerminal = useCallback(async (targetOverride?: string) => {
     const target = targetOverride ?? stateRef.current.target;
@@ -180,10 +187,7 @@ export function useClaudeOfficialLogin({
       });
     } catch (reason) {
       if (!mountedRef.current || attempt !== attemptRef.current) return;
-      if (
-        reason instanceof LocalApiError &&
-        (reason.code === "LOCAL_ONLY" || reason.status === 403)
-      ) {
+      if (reason instanceof LocalApiError && reason.code === "LOCAL_ONLY") {
         setState({ phase: "remote", ...(target !== undefined ? { target } : {}) });
         return;
       }
@@ -220,7 +224,7 @@ export function useClaudeOfficialLogin({
         if (!mountedRef.current || attempt !== attemptRef.current) return;
         const { session } = result;
         if (session.state === "succeeded") {
-          await finishSuccess(target, result.profiles);
+          await finishSuccess(attempt, target, result.profiles);
           return;
         }
         if (session.state === "pending") {
@@ -246,10 +250,7 @@ export function useClaudeOfficialLogin({
         });
       } catch (reason) {
         if (!mountedRef.current || attempt !== attemptRef.current) return;
-        if (
-          reason instanceof LocalApiError &&
-          (reason.code === "LOCAL_ONLY" || reason.status === 403)
-        ) {
+        if (reason instanceof LocalApiError && reason.code === "LOCAL_ONLY") {
           setState({ phase: "remote", ...(target !== undefined ? { target } : {}) });
           return;
         }
@@ -287,7 +288,7 @@ export function useClaudeOfficialLogin({
       const result = await apiRef.current.runtimeProfiles("claude");
       if (!mountedRef.current || attempt !== attemptRef.current) return;
       if (result.profiles.official?.login !== "no") {
-        await finishSuccess(target, result.profiles);
+        await finishSuccess(attempt, target, result.profiles);
         return;
       }
       setState((current) => ({
@@ -324,7 +325,7 @@ export function useClaudeOfficialLogin({
             const { session } = result;
             if (session.state === "succeeded") {
               stopped = true;
-              await finishSuccess(target, result.profiles);
+              await finishSuccess(attempt, target, result.profiles);
             } else if (session.state === "timed_out") {
               stopped = true;
               setState({
@@ -358,17 +359,31 @@ export function useClaudeOfficialLogin({
     };
   }, [state.phase, state.target, finishSuccess]);
 
-  // 退回「在终端登录」后的自动识别轮询
+  // 退回「在终端登录」后的自动识别轮询（最多 3 分钟，避免页面常开持续拉起钥匙串检查进程）
   useEffect(() => {
     if (state.phase !== "terminal") return;
     const pollProfiles = apiRef.current.runtimeProfiles;
     if (!pollProfiles) return;
     const attempt = attemptRef.current;
     const target = state.target;
+    const startedAt = Date.now();
     let stopped = false;
     let inFlight = false;
     const timer = window.setInterval(() => {
       if (stopped || inFlight || attempt !== attemptRef.current) return;
+      if (Date.now() - startedAt >= TERMINAL_POLL_MAX_MS) {
+        stopped = true;
+        window.clearInterval(timer);
+        setState((current) =>
+          current.phase === "terminal"
+            ? {
+                ...current,
+                notice: t("自动检测已暂停，在终端完成登录后点「检查登录状态」即可。"),
+              }
+            : current,
+        );
+        return;
+      }
       inFlight = true;
       void pollProfiles("claude")
         .then(
@@ -376,7 +391,7 @@ export function useClaudeOfficialLogin({
             if (stopped || !mountedRef.current || attempt !== attemptRef.current) return;
             if (result.profiles.official?.login !== "no") {
               stopped = true;
-              await finishSuccess(target, result.profiles);
+              await finishSuccess(attempt, target, result.profiles);
             }
           },
           () => undefined,
@@ -437,11 +452,21 @@ export function ClaudeOfficialLoginStatus({
             {t("重新打开")}
           </Button>
           {canOpenTerminal && (
-            <Button size="sm" variant="ghost" onClick={() => void login.openTerminal()}>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={state.phase === "starting"}
+              onClick={() => void login.openTerminal()}
+            >
               {t("在终端登录")}
             </Button>
           )}
-          <Button size="sm" variant="ghost" onClick={login.cancel}>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={state.phase === "starting"}
+            onClick={login.cancel}
+          >
             {t("取消")}
           </Button>
         </div>

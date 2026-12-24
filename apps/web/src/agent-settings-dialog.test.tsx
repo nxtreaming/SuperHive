@@ -412,6 +412,86 @@ describe("AgentSettingsDialog", () => {
     }
   });
 
+  it("caps terminal login polling after 3 minutes and avoids duplicate confirmation dialogs", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let signedIn = false;
+      const runtimeProfiles = vi.fn(async () => ({
+        profiles: {
+          provider: "claude" as const,
+          hiveDefault: "cli",
+          official: {
+            active: false,
+            login: (signedIn ? "yes" : "no") as "yes" | "no",
+            loginCommand: "claude auth login",
+            leftover: [],
+          },
+          profiles: [],
+          unsaved: false,
+          ccSwitch: null,
+        },
+      }));
+      const openRuntimeLogin = vi.fn(async () => undefined);
+      const local = {
+        mcpServers: async () => listed,
+        updateSettings: vi.fn(async () => agent),
+        act: async () => undefined,
+        canManage: true,
+        mode: "local" as const,
+        logs: async () => [],
+        remove: async () => undefined,
+        rename: async (_id: string, name: string) => ({ ...agent, name }),
+        models: async () => modelList,
+        runtimeProfiles,
+        startRuntimeLogin: vi.fn(async () => ({
+          session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+        })),
+        runtimeLoginStatus: vi.fn(async () => ({
+          session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+        })),
+        cancelRuntimeLogin: vi.fn(async () => ({
+          session: { provider: "claude" as const, state: "cancelled" as const, id: "s1" },
+        })),
+        openRuntimeLogin,
+      } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+      render(
+        <AgentSettingsDialog
+          agent={{ ...agent, profileId: "cli", resolvedProfileId: "cli" }}
+          local={local}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("combobox", { name: "使用配置" }));
+      fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+      expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "在终端登录" }));
+      expect(await screen.findByText(/已打开终端/)).toBeTruthy();
+
+      // 超过 3 分钟后自动停止轮询，提示手动点「检查登录状态」
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(182_000);
+      });
+      expect(await screen.findByText(/自动检测已暂停/)).toBeTruthy();
+      const countAfterStop = runtimeProfiles.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+      expect(runtimeProfiles.mock.calls.length).toBe(countAfterStop);
+
+      // 连续点两次「检查登录状态」且都识别成功：只弹一次确认框、只调用一次 updateSettings
+      signedIn = true;
+      const checkBtn = screen.getByRole("button", { name: "检查登录状态" });
+      fireEvent.click(checkBtn);
+      fireEvent.click(checkBtn);
+      const dialogs = await screen.findAllByRole("alertdialog", { name: /切换到「官方订阅」/ });
+      expect(dialogs).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "切换配置" }));
+      await waitFor(() => expect(local.updateSettings).toHaveBeenCalledTimes(1));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("picks an avatar from the popover next to the name, shows what auto would use, and rolls back a failed save", async () => {
     const user = userEvent.setup();
     const glm = {

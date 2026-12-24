@@ -727,6 +727,59 @@ describe("LocalLaunch 一次接入多个", () => {
     expect(screen.getByRole("button", { name: /在本机启动/ })).toHaveProperty("disabled", false);
   });
 
+  it("cancels pending browser login and unlocks profile pickers when the active draft is removed", async () => {
+    const { local } = makeLocal();
+    local.runtimeProfiles = vi.fn(async () => ({
+      profiles: {
+        provider: "claude" as const,
+        hiveDefault: "cli",
+        official: {
+          active: false,
+          login: "no" as const,
+          loginCommand: "claude auth login",
+          leftover: [],
+        },
+        profiles: [],
+        unsaved: false,
+        ccSwitch: null,
+      },
+    })) as unknown as LocalAgentsState["runtimeProfiles"];
+    local.startRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+    })) as unknown as LocalAgentsState["startRuntimeLogin"];
+    local.runtimeLoginStatus = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "pending" as const, id: "s1" },
+    })) as unknown as LocalAgentsState["runtimeLoginStatus"];
+    local.cancelRuntimeLogin = vi.fn(async () => ({
+      session: { provider: "claude" as const, state: "cancelled" as const, id: "s1" },
+    })) as unknown as LocalAgentsState["cancelRuntimeLogin"];
+    local.openRuntimeLogin = vi.fn(
+      async () => undefined,
+    ) as unknown as LocalAgentsState["openRuntimeLogin"];
+
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+      >
+        {null}
+      </LocalLaunch>,
+    );
+    await screen.findByRole("combobox", { name: "使用配置" });
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    fireEvent.click(screen.getAllByRole("combobox", { name: "使用配置" }).at(-1)!);
+    fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+    expect(await screen.findByText("等你在浏览器里登录…")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "移除 alpha2" }));
+    expect(local.cancelRuntimeLogin).toHaveBeenCalledWith("claude");
+    expect(screen.queryByText("等你在浏览器里登录…")).toBeNull();
+    expect(screen.getByRole("combobox", { name: "使用配置" })).toHaveProperty("disabled", false);
+  });
+
   async function failSecondLaunch() {
     const { local, create } = makeLocal();
     const memory: { current: LaunchMemory | null } = { current: null };
