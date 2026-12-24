@@ -816,6 +816,18 @@ export class AgentBridge {
           target.sessionCost = this.state.sessionCost;
         if (!target.sessionStats && this.state.sessionStats)
           target.sessionStats = this.state.sessionStats;
+        // 旧版单槽在子会话中断时，顶层 inflight 没有 sessionScope/laneKey，依赖 this.state.lane 判定归属；
+        // 必须在删掉 this.state.lane 之前先迁入对应子会话槽，否则 recoverInterruptedExecution 会误恢复到主对话。
+        if (
+          this.state.inflight &&
+          !this.state.inflight.sessionScope &&
+          (!this.state.inflight.laneKey ||
+            roomSessionOf(this.state.inflight.laneKey) === legacyScope)
+        ) {
+          const migrated: InflightState = { ...this.state.inflight, sessionScope: legacyScope };
+          (this.state.inflights ??= {})[legacyScope] ??= migrated;
+          delete this.state.inflight;
+        }
         delete this.state.lane;
         delete this.state.topicSeq;
         this.dropSession(MAIN_LANE);
@@ -2433,6 +2445,7 @@ export class AgentBridge {
   /** 成员列表的忙闲：正在跑一轮，或有任务在等上游恢复后自动继续；并发模式下附带分会话活跃轮次 */
   private syncTyping(): void {
     // 忙闲包括待重试，工具归属只看实际在跑的这一批（含已确认并入的引导）。
+    const concurrent = this.effectiveMaxConcurrency() > 1;
     const turnsBySession: Record<string, ActiveTurnRef[]> = {};
     const flat: ActiveTurnRef[] = [];
     for (const slot of this.slots.values()) {
@@ -2441,14 +2454,14 @@ export class AgentBridge {
         attempt: this.dispatchAttempts.get(id) ?? 1,
       }));
       if (refs.length > 0) {
-        turnsBySession[slot.scope] = refs;
+        if (concurrent) turnsBySession[slot.scope] = refs;
         flat.push(...refs);
       }
     }
     this.room.setTyping(
       this.anyActiveSlot() || this.waitingResume.size > 0,
       flat,
-      Object.keys(turnsBySession).length > 0 ? turnsBySession : undefined,
+      concurrent && Object.keys(turnsBySession).length > 0 ? turnsBySession : undefined,
     );
   }
 
@@ -3296,7 +3309,8 @@ export class AgentBridge {
         { signal: active.controller.signal },
       );
       // 经 hive_invoke 发出的委派、hive_ask_human 提的问题只是中间动作，服务端代发的回执（子任务、定时任务说明）
-      // 也不是这一轮自己发的；服务端以它名义发的房间提示（成了主 Agent）同样不算。都不能当成这一轮的回复，否则最终答复会被吞掉
+      // 也不是这一轮自己发的；服务端以它名义发的房间提示（成了主 Agent）以及跨房间/跨子会话转发过来的任务提示同样不算。
+      // 都不能当成这一轮的回复，否则最终答复会被吞掉
       const toolMessages = messagesAfterReply.messages.filter(
         (message) =>
           message.sessionId === sessionId &&
@@ -3305,7 +3319,9 @@ export class AgentBridge {
           message.kind !== "question" &&
           message.kind !== "receipt" &&
           message.kind !== "progress" &&
-          message.kind !== "notice",
+          message.kind !== "notice" &&
+          message.text?.key !== "roomPost.forwarded" &&
+          message.text?.key !== "roomPost.forwardedRemote",
       );
       // 这一轮用 hive_message_send 发过消息，最终回复仍要照常代发：工具发的往往只是中途的进度（「收到，开始做」），
       // 只有最终输出为静默标记、和已发的内容相同，或只是一句「已发送」时，才把工具发的那条当作这一轮的回复

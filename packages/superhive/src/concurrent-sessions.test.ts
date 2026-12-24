@@ -376,8 +376,23 @@ describe("AgentBridge 跨子会话并行执行", () => {
     await waitUntil(() => claw.mainResponder.calls.length === 2);
     claw.mainResponder.finish(1, "ok-2");
     await waitUntil(() => claw.room.statuses(m2.id).includes("completed"));
+    // OpenClaw 未声明 concurrent-sessions，整个运行期间均不发送 turnsBySession
+    expect(claw.room.typingEvents.every((event) => event.turnsBySession === undefined)).toBe(true);
 
-    // 旧版服务端（supportsConcurrentSessions = false）同样降级串行
+    // maxConcurrentSessions = 1 同样不声明并发且不发 turnsBySession
+    const serial = await makeBridge({ maxConcurrentSessions: 1 });
+    expect(serial.room.roomOptions.features).not.toContain(CONCURRENT_SESSIONS_FEATURE);
+    await serial.room.connect();
+    const mSerial = chat({ content: "@agent-a 单槽串行" });
+    serial.room.mention(mSerial);
+    await waitUntil(() => serial.mainResponder.calls.length === 1);
+    serial.mainResponder.finish(0, "ok-serial");
+    await waitUntil(() => serial.room.statuses(mSerial.id).includes("completed"));
+    expect(serial.room.typingEvents.every((event) => event.turnsBySession === undefined)).toBe(
+      true,
+    );
+
+    // 旧版服务端（supportsConcurrentSessions = false）同样降级串行且不发 turnsBySession
     const legacy = await makeBridge({ maxConcurrentSessions: 3, serverConcurrent: false });
     await legacy.room.connect();
     const m3 = chat({ content: "@agent-a 旧服主" });
@@ -391,6 +406,9 @@ describe("AgentBridge 跨子会话并行执行", () => {
     await waitUntil(() => (legacy.responders.get(s1)?.[0]?.calls.length ?? 0) === 1);
     legacy.responders.get(s1)![0]!.finish(0, "ok-4");
     await waitUntil(() => legacy.room.statuses(m4.id).includes("completed"));
+    expect(legacy.room.typingEvents.every((event) => event.turnsBySession === undefined)).toBe(
+      true,
+    );
   });
 
   it("单会话取消、单会话换新会话与空闲槽位 Responder 自动回收互不干扰", async () => {
@@ -521,5 +539,113 @@ describe("AgentBridge 跨子会话并行执行", () => {
     const saved = await store.load();
     expect(saved?.inflight).toBeUndefined();
     expect(saved?.inflights).toBeUndefined();
+  });
+
+  it("跨会话自派活（roomPost.forwarded）抵达正在运行的子会话时，不误判为本轮 toolMessages 吞掉终稿", async () => {
+    const { room, responders } = await makeBridge({ maxConcurrentSessions: 3 });
+    await room.connect();
+    const s1 = "66666666-6666-4666-8666-666666666666";
+
+    // 1. Turn 1 正在运行期间，主对话 via hive_room_post 往 s1 自派活（senderId === SELF，text.key === roomPost.forwarded）
+    const mTurn1 = chat({ sessionId: s1, content: "@agent-a 子会话第一轮" });
+    room.mention(mTurn1);
+    await waitUntil(() => (responders.get(s1)?.[0]?.calls.length ?? 0) === 1);
+    const relayedTask = chat({
+      sessionId: s1,
+      senderId: SELF,
+      senderName: "agent-a",
+      senderType: "agent",
+      content: "从主对话转来的任务：@agent-a 请核对配置",
+      mentions: ["agent-a"],
+      text: { key: "roomPost.forwarded", params: { from: "general", body: "@agent-a 请核对配置" } },
+    });
+    room.messages.push(relayedTask);
+
+    // Turn 1 以短确认「已发送」收尾：不得误把 relayedTask 当作已发回复而吞掉终稿
+    responders.get(s1)![0]!.finish(0, "已发送", "th-s1-a");
+    await waitUntil(() => room.statuses(mTurn1.id).includes("completed"));
+    expect(room.sent).toHaveLength(1);
+    expect(room.sent[0]!.content).toBe("已发送");
+    const completed1 = room.reports.find(
+      (item) => item.messageId === mTurn1.id && item.status === "completed",
+    );
+    expect(completed1?.replyMessageId).toBeTruthy();
+    expect(completed1?.replyMessageId).not.toBe(relayedTask.id);
+
+    // 2. Turn 2 期间同样收到 roomPost.forwarded，Turn 2 输出 NO_REPLY：不污染 replyMessageId
+    const mTurn2 = chat({ sessionId: s1, content: "@agent-a 子会话第二轮" });
+    room.mention(mTurn2);
+    await waitUntil(() => responders.get(s1)![0]!.calls.length === 2);
+    const relayedTask2 = chat({
+      sessionId: s1,
+      senderId: SELF,
+      senderName: "agent-a",
+      senderType: "agent",
+      content: "从主对话转来的第二条任务",
+      mentions: ["agent-a"],
+      text: { key: "roomPost.forwarded", params: { from: "general", body: "第二条任务" } },
+    });
+    room.messages.push(relayedTask2);
+
+    responders.get(s1)![0]!.finish(1, "NO_REPLY", "th-s1-a");
+    await waitUntil(() => room.statuses(mTurn2.id).includes("completed"));
+    expect(room.sent).toHaveLength(1);
+    const completed2 = room.reports.find(
+      (item) => item.messageId === mTurn2.id && item.status === "completed",
+    );
+    expect(completed2?.replyMessageId).toBeUndefined();
+  });
+
+  it("旧版单槽在子会话崩溃后升级迁移，先迁移顶层 inflight 再删 lane，threadId 恢复到对应子会话槽", async () => {
+    const s1 = "77777777-7777-4777-8777-777777777777";
+    const mSub = chat({ sessionId: s1, content: "@agent-a 旧版子会话中断任务" });
+    const { store } = await makeBridge({
+      maxConcurrentSessions: 3,
+      seedState: {
+        lane: `session/${s1}/main`,
+        lastProcessedSeq: mSub.seq,
+        inflight: {
+          executionId: "exec-legacy-sub",
+          messageIds: [mSub.id],
+          attempts: { [mSub.id]: 1 },
+          startedAt: new Date().toISOString(),
+          minSeq: mSub.seq,
+          delivering: true,
+          threadId: "th-sub-before-crash",
+          runtimePids: [],
+        },
+      },
+    });
+    const saved = await store.load();
+    expect(saved?.threadId).toBeUndefined();
+    expect(saved?.lane).toBeUndefined();
+    expect(saved?.inflight).toBeUndefined();
+    expect(saved?.inflights).toBeUndefined();
+    expect(saved?.sessions?.[s1]?.threadId).toBe("th-sub-before-crash");
+
+    // 可自动继续的旧版单槽子会话中断同样恢复到子会话槽，不污染主对话 threadId
+    const s2 = "88888888-8888-4888-8888-888888888888";
+    const mSub2 = chat({ sessionId: s2, content: "@agent-a 旧版子会话可续接中断" });
+    const resumable = await makeBridge({
+      maxConcurrentSessions: 3,
+      seedState: {
+        lane: `session/${s2}/main`,
+        lastProcessedSeq: mSub2.seq,
+        inflight: {
+          executionId: "exec-legacy-sub-resume",
+          messageIds: [mSub2.id],
+          attempts: { [mSub2.id]: 1 },
+          startedAt: new Date().toISOString(),
+          minSeq: mSub2.seq,
+          mutated: true,
+          toolUsed: true,
+          threadId: "th-sub-resumable",
+          runtimePids: [],
+        },
+      },
+    });
+    const savedResumable = await resumable.store.load();
+    expect(savedResumable?.threadId).toBeUndefined();
+    expect(savedResumable?.sessions?.[s2]?.threadId).toBe("th-sub-resumable");
   });
 });

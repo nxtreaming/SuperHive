@@ -9,7 +9,8 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { AGENT_FEATURES, type ServerEvent } from "@superhive/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
-import type { ChildHandle, SpawnAgent } from "./local-agents.js";
+import type { HiveDatabase } from "./database.js";
+import { autoSteerKey, type ChildHandle, type SpawnAgent } from "./local-agents.js";
 import { Peer } from "./test-peer.js";
 
 class FakeChild implements ChildHandle {
@@ -595,7 +596,7 @@ describe("同一 Agent 跨子会话并发时的 MCP 归属、停止与单会话�
     });
     const resetMainRes = await resetMainPromise;
     expect(resetMainRes.statusCode).toBe(200);
-    expect((resetMainRes.json() as { queued: boolean }).queued).toBe(false);
+    expect(resetMainRes.json()).toMatchObject({ queued: false, scoped: true });
 
     const mainAfter = (
       await app.inject({
@@ -633,7 +634,7 @@ describe("同一 Agent 跨子会话并发时的 MCP 归属、停止与单会话�
     });
     const resetSubRes = await resetSubPromise;
     expect(resetSubRes.statusCode).toBe(200);
-    expect((resetSubRes.json() as { queued: boolean }).queued).toBe(true);
+    expect(resetSubRes.json()).toMatchObject({ queued: true, scoped: true });
     const pendingPresence = (await rd.peer.next(
       (event) =>
         event.type === "presence.changed" &&
@@ -740,5 +741,375 @@ describe("同一 Agent 跨子会话并发时的 MCP 归属、停止与单会话�
         event.participant.username === "worker" &&
         !event.participant.newSessionPendingSessions?.length,
     );
+  });
+
+  it("并发 Bridge 在空闲、已停止或重试等待态携带 X-Hive-Session 均被 isCurrentTurn 拒绝写入", async () => {
+    const { app, join, connectMcp } = await setup();
+    const rd = await join("rd", "human");
+    const worker = await join("worker", "agent", "general", [
+      AGENT_FEATURES.roomSessions,
+      AGENT_FEATURES.concurrentSessions,
+      AGENT_FEATURES.activeTurn,
+    ]);
+    const subRes = await app.inject({
+      method: "POST",
+      url: "/api/rooms/general/sessions",
+      headers: { Authorization: "Bearer join-token" },
+      payload: { title: "空闲安全边界" },
+    });
+    const subId = (subRes.json() as { id: string }).id;
+
+    const mainMcp = await connectMcp("worker", "general", "main");
+    const subMcp = await connectMcp("worker", "general", subId);
+
+    // 1. 完全空闲时：带 X-Hive-Session: main 或 subId 都不得发消息、改白板
+    expect((await mainMcp.call("hive_message_send", { content: "空闲误写主" })).isError).toBe(true);
+    expect(
+      (
+        await mainMcp.call("hive_board_update", {
+          key: "idle-main",
+          slot: "in_progress",
+          summary: "不应写入",
+        })
+      ).isError,
+    ).toBe(true);
+    expect((await subMcp.call("hive_message_send", { content: "空闲误写子" })).isError).toBe(true);
+
+    // 2. 只有 main 在执行时：main 允许写，空闲的 subId 带头仍然被拒
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "active-main",
+      content: "@worker 开始主对话任务",
+    });
+    const mMain = (await worker.peer.next((event) => event.type === "agent.mentioned")) as Extract<
+      ServerEvent,
+      { type: "agent.mentioned" }
+    >;
+    worker.peer.send({ type: "invocation.report", messageId: mMain.message.id, status: "running" });
+    worker.peer.send({
+      type: "agent.typing",
+      active: true,
+      turn: [{ messageId: mMain.message.id, attempt: 1 }],
+      turnsBySession: { main: [{ messageId: mMain.message.id, attempt: 1 }] },
+    });
+    expect(
+      (
+        await mainMcp.call("hive_board_update", {
+          key: "active-main-ok",
+          slot: "in_progress",
+          summary: "合法写入",
+        })
+      ).isError,
+    ).not.toBe(true);
+    expect((await subMcp.call("hive_message_send", { content: "子会话仍空闲" })).isError).toBe(
+      true,
+    );
+
+    // 3. 重试等待态（active: true 但 turnsBySession 为空）：拒绝写入
+    worker.peer.send({
+      type: "agent.typing",
+      active: true,
+      turn: [],
+      turnsBySession: {},
+    });
+    expect((await mainMcp.call("hive_message_send", { content: "重试等待误写" })).isError).toBe(
+      true,
+    );
+    expect(
+      (
+        await mainMcp.call("hive_board_update", {
+          key: "retry-wait",
+          slot: "in_progress",
+          summary: "不应写入",
+        })
+      ).isError,
+    ).toBe(true);
+
+    // 4. 停止/结束态（active: false）：拒绝写入
+    worker.peer.send({
+      type: "agent.typing",
+      active: false,
+      turn: [],
+    });
+    expect((await mainMcp.call("hive_message_send", { content: "已停误写" })).isError).toBe(true);
+    expect(
+      (
+        await mainMcp.call("hive_board_update", {
+          key: "after-stop",
+          slot: "in_progress",
+          summary: "不应写入",
+        })
+      ).isError,
+    ).toBe(true);
+  });
+
+  it("并发双会话执行时，发送并引导（steer: true）与自动引导（autoSteers）在主对话和子会话分别生效", async () => {
+    const { app, join } = await setup();
+    const rd = await join("rd", "human");
+    const worker = await join("worker", "agent", "general", [
+      AGENT_FEATURES.roomSessions,
+      AGENT_FEATURES.concurrentSessions,
+      AGENT_FEATURES.activeTurn,
+    ]);
+    const subRes = await app.inject({
+      method: "POST",
+      url: "/api/rooms/general/sessions",
+      headers: { Authorization: "Bearer join-token" },
+      payload: { title: "并发引导子会话" },
+    });
+    const subId = (subRes.json() as { id: string }).id;
+
+    // 同时启动 main 与 subId 两轮任务
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "steer-base-main",
+      content: "@worker 主任务开始",
+    });
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "steer-base-sub",
+      sessionId: subId,
+      content: "@worker 子任务开始",
+    });
+    const mMain = (await worker.peer.next(
+      (event) => event.type === "agent.mentioned" && !event.message.sessionId,
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    const mSub = (await worker.peer.next(
+      (event) => event.type === "agent.mentioned" && event.message.sessionId === subId,
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+
+    worker.peer.send({ type: "invocation.report", messageId: mMain.message.id, status: "running" });
+    worker.peer.send({ type: "invocation.report", messageId: mSub.message.id, status: "running" });
+    worker.peer.send({
+      type: "agent.typing",
+      active: true,
+      turn: [
+        { messageId: mMain.message.id, attempt: 1 },
+        { messageId: mSub.message.id, attempt: 1 },
+      ],
+      turnsBySession: {
+        main: [{ messageId: mMain.message.id, attempt: 1 }],
+        [subId]: [{ messageId: mSub.message.id, attempt: 1 }],
+      },
+    });
+
+    // 1. 显式 steer: true 在主对话与子会话都能独立引导
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "steer-main-1",
+      content: "@worker 主对话插一句引导",
+      steer: true,
+    });
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "steer-sub-1",
+      sessionId: subId,
+      content: "@worker 子会话插一句引导",
+      steer: true,
+    });
+    const steeredMain = (await worker.peer.next(
+      (event) =>
+        event.type === "agent.mentioned" && event.message.content.includes("主对话插一句引导"),
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    const steeredSub = (await worker.peer.next(
+      (event) =>
+        event.type === "agent.mentioned" && event.message.content.includes("子会话插一句引导"),
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    expect(steeredMain.steer).toBe(true);
+    expect(steeredSub.steer).toBe(true);
+
+    // 2. 打开 autoSteers 后，不带 steer: true 的普通人类消息在两个并发会话也均自动引导
+    (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase.setSetting(
+      autoSteerKey("worker"),
+      "1",
+    );
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "autosteer-main",
+      content: "@worker 主对话自动引导",
+    });
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "autosteer-sub",
+      sessionId: subId,
+      content: "@worker 子会话自动引导",
+    });
+    const autoMain = (await worker.peer.next(
+      (event) =>
+        event.type === "agent.mentioned" && event.message.content.includes("主对话自动引导"),
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    const autoSub = (await worker.peer.next(
+      (event) =>
+        event.type === "agent.mentioned" && event.message.content.includes("子会话自动引导"),
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    expect(autoMain.steer).toBe(true);
+    expect(autoSub.steer).toBe(true);
+  });
+
+  it("deleteSession 与 clearRoom 同步清理 managed_worktree_session_focus，非并发 Bridge 换新返回 scoped: false", async () => {
+    const repo = initTempGitRepo();
+    const { app, ownerHeaders, join, connectMcp, localAgentId, localLaunchId } = await setup({
+      withLocalAgent: true,
+      workspace: repo,
+    });
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const rd = await join("rd", "human");
+    const worker = await join(
+      "worker",
+      "agent",
+      "general",
+      [
+        AGENT_FEATURES.newSession,
+        AGENT_FEATURES.roomSessions,
+        AGENT_FEATURES.concurrentSessions,
+        AGENT_FEATURES.activeTurn,
+      ],
+      "join-token",
+      localLaunchId,
+    );
+    const createSub = async (title: string) =>
+      (
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/rooms/general/sessions",
+            headers: { Authorization: "Bearer join-token" },
+            payload: { title },
+          })
+        ).json() as { id: string }
+      ).id;
+    const sub1 = await createSub("待删子会话");
+    const sub2 = await createSub("保留再清空子会话");
+
+    // 两个子会话分别建 worktree，写入 managed_worktree_session_focus
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "wt-sub1",
+      sessionId: sub1,
+      content: "@worker sub1 建目录",
+    });
+    rd.peer.send({
+      type: "message.send",
+      clientMessageId: "wt-sub2",
+      sessionId: sub2,
+      content: "@worker sub2 建目录",
+    });
+    const m1 = (await worker.peer.next(
+      (event) => event.type === "agent.mentioned" && event.message.sessionId === sub1,
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    const m2 = (await worker.peer.next(
+      (event) => event.type === "agent.mentioned" && event.message.sessionId === sub2,
+    )) as Extract<ServerEvent, { type: "agent.mentioned" }>;
+    worker.peer.send({ type: "invocation.report", messageId: m1.message.id, status: "running" });
+    worker.peer.send({ type: "invocation.report", messageId: m2.message.id, status: "running" });
+    worker.peer.send({
+      type: "agent.typing",
+      active: true,
+      turn: [
+        { messageId: m1.message.id, attempt: 1 },
+        { messageId: m2.message.id, attempt: 1 },
+      ],
+      turnsBySession: {
+        [sub1]: [{ messageId: m1.message.id, attempt: 1 }],
+        [sub2]: [{ messageId: m2.message.id, attempt: 1 }],
+      },
+    });
+    const agentHeaders = {
+      authorization: "Bearer join-token",
+      "x-hive-room": "general",
+      "x-hive-agent-name": "worker",
+    };
+    await app.inject({
+      url: `/api/agent/worktree?messageId=${m1.message.id}`,
+      headers: agentHeaders,
+    });
+    await app.inject({
+      url: `/api/agent/worktree?messageId=${m2.message.id}`,
+      headers: agentHeaders,
+    });
+    const mcp1 = await connectMcp("worker", "general", sub1);
+    const mcp2 = await connectMcp("worker", "general", sub2);
+    const wt1 = await mcp1.call("hive_worktree_create", { slug: "cleanup-sub1" });
+    const wt2 = await mcp2.call("hive_worktree_create", { slug: "cleanup-sub2" });
+    expect(wt1.isError, wt1.content[0]?.text).not.toBe(true);
+    expect(wt2.isError, wt2.content[0]?.text).not.toBe(true);
+    const wt1Path = wt1.structuredContent!.worktree.path as string;
+    closers.push(() => rmSync(path.dirname(wt1Path), { recursive: true, force: true }));
+
+    // 结束两个调用，等服务端落盘终态后再删子会话和清空房间
+    worker.peer.send({ type: "invocation.report", messageId: m1.message.id, status: "completed" });
+    worker.peer.send({ type: "invocation.report", messageId: m2.message.id, status: "completed" });
+    worker.peer.send({ type: "agent.typing", active: false, turn: [] });
+    await vi.waitFor(() => {
+      const invs = db.listInvocations("general");
+      expect(invs.find((item) => item.messageId === m1.message.id)?.status).toBe("completed");
+      expect(invs.find((item) => item.messageId === m2.message.id)?.status).toBe("completed");
+      const rows = db
+        .connection()
+        .prepare("SELECT session_scope FROM managed_worktree_session_focus WHERE room_id = ?")
+        .all("general") as Array<{ session_scope: string }>;
+      expect(rows.map((r) => r.session_scope).sort()).toEqual([sub1, sub2].sort());
+    });
+
+    // 1. 删除 sub1：只清 sub1 的 session_focus，保留 sub2
+    const delRes = await app.inject({
+      method: "DELETE",
+      url: `/api/rooms/general/sessions/${sub1}`,
+      headers: { Authorization: "Bearer join-token", ...ownerHeaders },
+      payload: { confirm: true, latestSeq: db.latestSeq("general", sub1) },
+    });
+    expect(delRes.statusCode, delRes.body).toBe(200);
+    const afterDelete = db
+      .connection()
+      .prepare("SELECT session_scope FROM managed_worktree_session_focus WHERE room_id = ?")
+      .all("general") as Array<{ session_scope: string }>;
+    expect(afterDelete.map((r) => r.session_scope)).toEqual([sub2]);
+
+    // 2. 清空房间（保留白板）：清掉该房间剩余全部 session_focus
+    const clearRes = await app.inject({
+      method: "POST",
+      url: "/api/local/rooms/general/clear",
+      headers: ownerHeaders,
+      payload: { username: "rd", whiteboard: "keep" },
+    });
+    expect(clearRes.statusCode).toBe(200);
+    const afterClear = db
+      .connection()
+      .prepare("SELECT session_scope FROM managed_worktree_session_focus WHERE room_id = ?")
+      .all("general") as Array<{ session_scope: string }>;
+    expect(afterClear).toEqual([]);
+
+    // 3. 不支持 concurrent-sessions 的串行 Bridge（如 OpenClaw / 旧版）重连后，换新子会话退回整房并返回 scoped: false
+    worker.peer.socket.close();
+    await vi.waitFor(async () => {
+      const serial = await join(
+        "worker",
+        "agent",
+        "general",
+        [AGENT_FEATURES.newSession, AGENT_FEATURES.roomSessions, AGENT_FEATURES.activeTurn],
+        "join-token",
+        localLaunchId,
+      );
+      const sub3 = await createSub("串行换新子会话");
+      const resetPromise = app.inject({
+        method: "POST",
+        url: `/api/local/agents/${localAgentId}/new-session`,
+        headers: ownerHeaders,
+        payload: { roomId: "general", sessionId: sub3 },
+      });
+      const req = (await serial.peer.next(
+        (event) => event.type === "agent.new-session",
+      )) as Extract<ServerEvent, { type: "agent.new-session" }>;
+      // 服务端降级整房换新：不带 sessionId
+      expect(req.sessionId).toBeUndefined();
+      serial.peer.send({
+        type: "agent.new-session.ack",
+        requestId: req.requestId,
+        queued: false,
+      });
+      const res = await resetPromise;
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ queued: false, scoped: false });
+    });
   });
 });

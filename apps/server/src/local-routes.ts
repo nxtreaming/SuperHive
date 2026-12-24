@@ -301,7 +301,7 @@ export type LocalRoomActions = {
     roomId: string,
     agentName: string,
     sessionScope?: string,
-  ) => Promise<{ queued: boolean }>;
+  ) => Promise<{ queued: boolean; scoped?: boolean }>;
   /** 在这台电脑上开终端执行命令；测试里替换掉 */
   openTerminal?: (command: string) => Promise<void>;
   spawnRuntimeLogin?: RuntimeLoginSpawner;
@@ -1474,7 +1474,7 @@ export function registerLocalAgentRoutes(
       try {
         if (!rooms.newAgentSession) throw new Error("newAgentSession unavailable");
         const agent = supervisor!.get(request.params.id);
-        const { queued } = await rooms.newAgentSession(
+        const { queued, scoped } = await rooms.newAgentSession(
           parsed.data.roomId,
           agent.name,
           parsed.data.sessionId,
@@ -1485,7 +1485,7 @@ export function registerLocalAgentRoutes(
           { key: "im.audit.agentNewSession", params: { name: agent.name } },
           true,
         );
-        return { agent, queued };
+        return { agent, queued, ...(scoped !== undefined ? { scoped } : {}) };
       } catch (error) {
         return fail(reply, error);
       }

@@ -3334,7 +3334,8 @@ export function App({
     participant?.newSessionPending === true ||
     Boolean(participant?.newSessionPendingSessions?.includes(currentSessionKey));
   const isBusyInCurrentSession = (participant: Participant) => {
-    if (!activeSessionScope) return participant.status === "busy";
+    if (!activeSessionScope || participant.provider === "openclaw")
+      return participant.status === "busy";
     return [...room.invocations.values()].some(
       (item) =>
         item.roomId === currentRoomId &&
@@ -3342,7 +3343,7 @@ export function App({
         item.sessionId === sessionId &&
         (item.status === "running" ||
           item.status === "cancelling" ||
-          item.status === "waiting_human"),
+          (item.status === "waiting_human" && !item.finishedAt)),
     );
   };
 
@@ -3395,10 +3396,15 @@ export function App({
    */
   async function newAgentSession(agent: LocalAgent) {
     try {
-      const queued = await local.newSession(agent.id, currentRoomId, activeSessionScope);
-      const scopeLabel = sessionId
-        ? currentRoom?.sessions?.find((item) => item.id === sessionId)?.title
-        : undefined;
+      const { queued, scoped } = await local.newSession(
+        agent.id,
+        currentRoomId,
+        activeSessionScope,
+      );
+      const scopeLabel =
+        scoped && sessionId
+          ? currentRoom?.sessions?.find((item) => item.id === sessionId)?.title
+          : undefined;
       setGotoNotice(
         queued
           ? scopeLabel
@@ -4646,7 +4652,11 @@ export function App({
           }
           roomWorkspace={currentRoomWorkspace ?? undefined}
           newSessionPending={isNewSessionPending(localMember)}
-          onNewSession={() => local.newSession(settingsAgent.id, currentRoomId, activeSessionScope)}
+          onNewSession={() =>
+            local
+              .newSession(settingsAgent.id, currentRoomId, activeSessionScope)
+              .then((res) => res.queued)
+          }
           onOpenTerminal={() => void openAgentTerminal(settingsAgent)}
           initialLogsOpen={settingsLogsOpen}
           onReport={() => {

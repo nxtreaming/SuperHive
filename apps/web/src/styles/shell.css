@@ -1947,6 +1947,11 @@ div.member[role="button"] {
   font-weight: var(--weight-medium);
 }
 
+/* 展开详情且同行有任务预览时，限制状态/长子会话名占比，防止把摘要挤成 0px */
+.member-work:not(.waiting) span:first-child:not(:last-child) {
+  max-width: 55%;
+}
+
 .member-work.waiting span:first-child {
   color: var(--warning);
 }

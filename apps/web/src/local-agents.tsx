@@ -216,9 +216,14 @@ export type LocalAgentsState = {
   act(id: string, action: AgentAction, options?: { now?: boolean }): Promise<void>;
   /**
    * 给本机 Agent 在这个房间换新会话：丢掉它当前的会话，下一轮带完整上下文从新会话开始，聊天记录不动。
-   * 返回 true 表示已安排（它手上有任务，做完再换）；它不在线、还是不认这条消息的旧版程序、没回应时抛错
+   * queued 表示已安排（它手上有任务，做完再换）；scoped 表示这次确实只换了指定的单个子会话/主对话，
+   * 不支持并发的旧版或 OpenClaw Bridge 降级整房换新时为 false。它不在线、旧版不认或没回应时抛错
    */
-  newSession(id: string, roomId: string, sessionId?: string): Promise<boolean>;
+  newSession(
+    id: string,
+    roomId: string,
+    sessionId?: string,
+  ): Promise<{ queued: boolean; scoped: boolean }>;
   /**
    * 在 Server 所在电脑上开终端，接着 Agent 在这个房间的同一个会话（只限本机）；
    * 返回执行的命令。还没有会话、正在执行或在别的设备上时抛错，错误里带 command 时可以复制手动运行。
@@ -897,12 +902,13 @@ export function useLocalAgents(
         method: "POST",
         body: JSON.stringify({ roomId, ...(sessionId ? { sessionId } : {}) }),
       });
-      const { agent, queued } = (await response.json()) as {
+      const { agent, queued, scoped } = (await response.json()) as {
         agent: LocalAgent;
         queued: boolean;
+        scoped?: boolean;
       };
       applyAgent(agent, seq);
-      return queued;
+      return { queued, scoped: scoped ?? Boolean(sessionId) };
     },
     [request, applyAgent],
   );

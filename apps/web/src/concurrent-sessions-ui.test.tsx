@@ -133,4 +133,25 @@ describe("SidePanel 跨子会话并行状态展示", () => {
     fireEvent.click(screen.getByText("agent-multi"));
     expect(openAgentTask).toHaveBeenCalledWith("agent-multi");
   });
+
+  it("展开详情态长子会话标题与任务预览分列渲染，便于长标题截断而不挤没预览", () => {
+    const now = new Date().toISOString();
+    renderSidePanel({
+      "agent-long": {
+        count: 1,
+        seq: 20,
+        status: "执行中",
+        sessionTitle: "前端并发子会话交互与移动端抽屉适配验证",
+        preview: "验证窄屏与长标题排版",
+        runningSince: now,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "显示详情" }));
+    const work = document.querySelector(".member-work");
+    expect(work).toBeTruthy();
+    const spans = work!.querySelectorAll("span");
+    expect(spans).toHaveLength(2);
+    expect(spans[0]!.textContent).toBe("执行中 · 前端并发子会话交互与移动端抽屉适配验证");
+    expect(spans[1]!.textContent).toBe("验证窄屏与长标题排版");
+  });
 });

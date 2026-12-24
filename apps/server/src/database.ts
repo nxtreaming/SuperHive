@@ -2387,6 +2387,9 @@ export class HiveDatabase {
       const invocations = this.db.prepare("DELETE FROM invocations WHERE room_id = ?").run(roomId);
       const messages = this.db.prepare("DELETE FROM messages WHERE room_id = ?").run(roomId);
       this.db.prepare("DELETE FROM room_sessions WHERE room_id = ?").run(roomId);
+      if (this.tableExists("managed_worktree_session_focus")) {
+        this.db.prepare("DELETE FROM managed_worktree_session_focus WHERE room_id = ?").run(roomId);
+      }
       this.db
         .prepare("DELETE FROM read_positions WHERE substr(room_id,1,?) = ?")
         .run(roomId.length + 1, roomId + "/");
@@ -4726,7 +4729,7 @@ export class HiveDatabase {
       .run(names.length ? JSON.stringify(names) : null, id);
   }
 
-  private tableExists(name: string): boolean {
+  tableExists(name: string): boolean {
     return Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
     );

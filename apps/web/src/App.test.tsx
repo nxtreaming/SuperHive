@@ -228,9 +228,10 @@ const localApi: {
   /** 房主密码设没设（GET /api/local/owner-password）；PUT 带密码就算设了 */
   ownerPassword: { set: boolean };
   /** 收到的换新会话请求（POST /api/local/agents/:id/new-session 的正文） */
-  newSessionRequests: Array<{ roomId: string } | null>;
-  /** 换新会话接口下一次怎么回：queued=已安排；newSessionError 有值时回这个错误 */
+  newSessionRequests: Array<{ roomId: string; sessionId?: string } | null>;
+  /** 换新会话接口下一次怎么回：queued=已安排；scoped=是否按单子会话生效；newSessionError 有值时回这个错误 */
   newSessionQueued: boolean;
+  newSessionScoped?: boolean;
   newSessionError: string | undefined;
   /** 带到别人房间的 Agent（GET /api/local/remote-joins）；让它离线、重新上线改这里的状态 */
   remoteJoins: RemoteJoin[];
@@ -360,6 +361,7 @@ describe("App mention autocomplete", () => {
     remoteApi.requests = [];
     localApi.newSessionRequests = [];
     localApi.newSessionQueued = false;
+    delete localApi.newSessionScoped;
     localApi.newSessionError = undefined;
     localApi.remoteJoins = [];
     roomPins.ids = [];
@@ -529,13 +531,21 @@ describe("App mention autocomplete", () => {
           if (/\/api\/local\/agents\/[^/]+\/start$/.test(url))
             return jsonResponse({ agent: localApi.agents[0] });
           if (/\/api\/local\/agents\/[^/]+\/new-session$/.test(url)) {
-            localApi.newSessionRequests.push(JSON.parse(String(init!.body)) as { roomId: string });
+            localApi.newSessionRequests.push(
+              JSON.parse(String(init!.body)) as { roomId: string; sessionId?: string },
+            );
             if (localApi.newSessionError)
               return jsonResponse(
                 { error: localApi.newSessionError, code: "AGENT_NEW_SESSION_OFFLINE" },
                 409,
               );
-            return jsonResponse({ agent: localApi.agents[0], queued: localApi.newSessionQueued });
+            return jsonResponse({
+              agent: localApi.agents[0],
+              queued: localApi.newSessionQueued,
+              ...(localApi.newSessionScoped !== undefined
+                ? { scoped: localApi.newSessionScoped }
+                : {}),
+            });
           }
           const remote =
             /\/api\/local\/rooms\/[^/]+\/remote-agents\/([^/?]+)(\/models|\/settings)?/.exec(url);
@@ -4582,6 +4592,104 @@ describe("App mention autocomplete", () => {
     openMenu();
     await user.click(item().getByRole("menuitem", { name: "换新会话" }));
     expect((await screen.findByRole("alert")).textContent).toContain("现在不在线");
+  });
+
+  it("子会话换新会话：已结束的 waiting_human 不误标忙碌，服务端降级整房（scoped=false）时提示整房口径", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+    localApi.enabled = true;
+    localApi.agents = [localAgent({ name: "local-one", status: "running" })];
+    const subId = "99999999-9999-4999-8999-999999999999";
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const local = {
+      ...participant("00000000-0000-4000-8000-000000000003", "local-one", "agent"),
+      provider: "claude" as const,
+      status: "online" as const,
+    };
+    act(() => {
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, local],
+        messages: [],
+        latestSeq: 1,
+        invocations: [
+          {
+            id: "inv-ended-ask",
+            roomId: "general",
+            sessionId: subId,
+            messageId: "00000000-0000-4000-8000-000000000101",
+            agentId: local.id,
+            agentName: "local-one",
+            requesterName: "Alice",
+            requesterType: "human",
+            status: "waiting_human",
+            attempts: 1,
+            createdAt: "2026-12-24T00:00:00.000Z",
+            updatedAt: "2026-12-24T00:00:05.000Z",
+            finishedAt: "2026-12-24T00:00:05.000Z",
+          },
+        ],
+      });
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: {
+          ...roomSummary("general"),
+          latestSeq: 2,
+          sessions: [
+            { id: "main", title: "", firstSeq: 1, latestSeq: 1, unreadSeq: 1, archived: false },
+            {
+              id: subId,
+              title: "性能排查",
+              firstSeq: 2,
+              latestSeq: 2,
+              unreadSeq: 2,
+              archived: false,
+            },
+          ],
+        },
+      });
+    });
+
+    // 切入子会话「性能排查」
+    const subButton = [
+      ...document.querySelectorAll<HTMLButtonElement>(".session-branch .session-row"),
+    ].find((button) => button.textContent?.includes("性能排查"))!;
+    expect(subButton).toBeTruthy();
+    await user.click(subButton);
+    const memberRow = () =>
+      screen
+        .getAllByText("local-one")
+        .map((node) => node.closest(".member-row"))
+        .find(Boolean)!;
+    const openMenu = () => fireEvent.contextMenu(memberRow(), { clientX: 300, clientY: 200 });
+    const item = () => within(screen.getByRole("menu", { name: "local-one" }));
+    const toast = () => document.querySelector(".goto-toast")?.textContent;
+
+    // 1. waiting_human 已有 finishedAt（回合已结束，只等人答）：菜单不得误标「做完任务后」
+    openMenu();
+    expect(item().getByRole("menuitem", { name: "换新会话" }).textContent).toBe("换新会话");
+
+    // 2. 服务端返回 scoped: false（不支持并发的 Bridge 降级整房换新）：提示整房口径而非单子会话
+    localApi.newSessionScoped = false;
+    await user.click(item().getByRole("menuitem", { name: "换新会话" }));
+    await waitFor(() =>
+      expect(localApi.newSessionRequests).toEqual([{ roomId: "general", sessionId: subId }]),
+    );
+    await waitFor(() => expect(toast()).toBe("已给 local-one 换新会话，下一轮从新会话开始。"));
+
+    // 3. 服务端返回 scoped: true（支持并发的 Bridge 单子会话换新）：提示包含子会话名
+    localApi.newSessionScoped = true;
+    openMenu();
+    await user.click(item().getByRole("menuitem", { name: "换新会话" }));
+    await waitFor(() =>
+      expect(toast()).toBe("已给 local-one 在「性能排查」换新会话，下一轮从新会话开始。"),
+    );
   });
 
   it("从齿轮打开设置立即聚焦身份，Esc 关闭回到齿轮，齿轮上的按键不触发提及", async () => {

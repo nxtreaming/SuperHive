@@ -191,6 +191,11 @@ export class RoomPruner {
       }
       this.db.prepare("DELETE FROM read_positions WHERE room_id=?").run(sessionReadKey(roomId, id));
       this.db.prepare("DELETE FROM room_sessions WHERE room_id=? AND id=?").run(roomId, id);
+      if (this.deps.database.tableExists("managed_worktree_session_focus")) {
+        this.db
+          .prepare("DELETE FROM managed_worktree_session_focus WHERE room_id=? AND session_scope=?")
+          .run(roomId, id);
+      }
       return blobs;
     });
     // 提交成功后才回收没有其它消息引用的附件。

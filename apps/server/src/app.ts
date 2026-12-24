@@ -2963,6 +2963,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
               ...(scoped ? { sessionId: scoped } : {}),
             }),
           ),
+          scoped: Boolean(scoped),
         };
       } catch (error) {
         if (error instanceof BridgeRequestError)
@@ -4608,7 +4609,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           message.kind !== "schedule" &&
           !answered &&
           (options.steer === true || autoSteers(agent)) &&
-          runningInvocations(agent, invocation.id).some(
+          runningInvocations(agent, invocation.id, message.sessionId ?? "main").some(
             (item) => item.sessionId === message.sessionId,
           ));
       if (steer && !answeredInTurn) {
@@ -11094,7 +11095,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (onlineAgent(participant.roomId, participant.username) !== connection) return false;
       if (requestedScope !== undefined && turnsBySession) {
         if (connection?.turnsBySession?.get(requestedScope) !== turn) return false;
-        return Boolean(batch && (!turn || trigger));
+        return Boolean(turn && batch && trigger);
       }
       if (connection?.turnsBySession && connection.turnsBySession.size > 1) return false;
       if (connection?.turn !== turn) return false;
@@ -13219,7 +13220,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             connection.version = event.version;
             connection.workspace = event.workspace;
             connection.features = event.features;
-            if (event.features?.includes(AGENT_FEATURES.activeTurn)) connection.turn = new Map();
+            if (
+              event.features?.includes(AGENT_FEATURES.activeTurn) ||
+              event.features?.includes(AGENT_FEATURES.concurrentSessions)
+            )
+              connection.turn = new Map();
             if (event.features?.includes(AGENT_FEATURES.concurrentSessions))
               connection.turnsBySession = new Map();
             if (event.gitProject) connection.gitProject = event.gitProject;
@@ -13499,7 +13504,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       if (event.type === "agent.typing") {
         if (participant.type === "agent") {
-          if (connection.turnsBySession || event.turnsBySession) {
+          if (connection.turnsBySession) {
             const previous = connection.turnsBySession;
             const next = new Map<string, Map<string, number>>();
             if (event.active && event.turnsBySession) {
