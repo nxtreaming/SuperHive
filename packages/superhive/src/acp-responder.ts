@@ -1109,8 +1109,12 @@ export class AcpResponder implements AgentResponder {
           `${this.options.label} 引导请求已发送但未确认是否接收；不能将同一消息退回队列重放。`,
         ),
       );
-      this.recordFinalOutcome(turn, call, { error });
-      if (turn.prompts.size === 0) this.finishAllPrompts(turn);
+      if (turn.prompts.size === 0) {
+        this.recordFinalOutcome(turn, call, { error });
+        this.finishAllPrompts(turn);
+      } else if (!prev.done) {
+        turn.currentPrompt = prev;
+      }
       return;
     }
 

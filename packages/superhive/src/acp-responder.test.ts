@@ -2640,4 +2640,34 @@ describe("AcpResponder concurrent session/prompt handoff steering (promptSteer)"
     release();
     await reply;
   });
+
+  it("does not override a still-running prompt when a steered prompt rejects with a non-RPC error", async () => {
+    const prompts: Array<{ message: Message; agent: FakeAgent }> = [];
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          prompts.push({ message, agent });
+        },
+      }),
+      { promptSteer: true },
+    );
+
+    const reply = responder.reply({ instructions: "rules", prompt: "p1" });
+    await flush();
+
+    // 模拟在途的引导请求触发非 RPC 异常，而旧请求仍正常运行并最终成功
+    const originalRequest = (responder as any).request.bind(responder);
+    vi.spyOn(responder as any, "request").mockImplementationOnce((...args: any[]) => {
+      if (args[1] === "session/prompt") {
+        return Promise.reject(new Error("synthetic transport write failure"));
+      }
+      return originalRequest(...args);
+    });
+
+    await expect(responder.steer("p2")).rejects.toBeInstanceOf(AgentExecutionUncertainError);
+
+    prompts[0]!.agent.update("ses-new", text("p1-still-succeeded"));
+    prompts[0]!.agent.emit({ id: prompts[0]!.message.id, result: { stopReason: "end_turn" } });
+    await expect(reply).resolves.toEqual({ text: "p1-still-succeeded", threadId: "ses-new" });
+  });
 });
