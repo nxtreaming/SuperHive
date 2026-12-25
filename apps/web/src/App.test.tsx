@@ -8600,6 +8600,10 @@ describe("App mention autocomplete", () => {
       ...participant("00000000-0000-4000-8000-000000000002", "helper", "agent"),
       provider: "claude",
     };
+    const agyHelper = {
+      ...participant("00000000-0000-4000-8000-000000000004", "agy-helper", "agent"),
+      provider: "agy",
+    };
     const idle = {
       ...participant("00000000-0000-4000-8000-000000000003", "idle", "agent"),
       provider: "claude",
@@ -8609,7 +8613,7 @@ describe("App mention autocomplete", () => {
       socket.serverEvent({
         type: "room.snapshot",
         self,
-        participants: [self, helper, idle],
+        participants: [self, helper, agyHelper, idle],
         messages: [],
         latestSeq: 0,
         invocations: [
@@ -8619,6 +8623,19 @@ describe("App mention autocomplete", () => {
             messageId: "00000000-0000-4000-8000-0000000000f2",
             agentId: helper.id,
             agentName: "helper",
+            requesterName: "Alice",
+            requesterType: "human",
+            status: "running",
+            attempts: 1,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            id: "00000000-0000-4000-8000-0000000000f3",
+            roomId: "general",
+            messageId: "00000000-0000-4000-8000-0000000000f4",
+            agentId: agyHelper.id,
+            agentName: "agy-helper",
             requesterName: "Alice",
             requesterType: "human",
             status: "running",
@@ -8637,6 +8654,13 @@ describe("App mention autocomplete", () => {
     expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({
       type: "message.send",
       content: "@helper 顺便把 README 也改了",
+      steer: true,
+    });
+    fireEvent.change(composer, { target: { value: "@agy-helper 顺便补下测试" } });
+    fireEvent.click(screen.getByRole("button", { name: "引导" }));
+    expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({
+      type: "message.send",
+      content: "@agy-helper 顺便补下测试",
       steer: true,
     });
   });

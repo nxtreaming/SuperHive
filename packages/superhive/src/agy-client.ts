@@ -198,6 +198,7 @@ export function createAgyResponder(
       ...(options.model ? { defaultModel: options.model } : {}),
       systemPromptMeta: agySystemPromptMeta,
       sessionMeta: agyEagerHiveMcpMeta(),
+      promptSteer: true,
       diagnostics: agyDiagnostics(AGY_AUTH_HINT, options.log),
     },
     dependencies,

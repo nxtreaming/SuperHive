@@ -529,4 +529,35 @@ describe("agy 脱敏诊断", () => {
     expect(log.mock.calls.flat().join(" ")).not.toContain(marker);
     expect(stderr.mock.calls.map(([chunk]) => String(chunk)).join("")).not.toContain(marker);
   });
+
+  it("运行中引导被权限等待拒绝时脱敏记录，不泄露会话或消息内容", async () => {
+    const prompts: Array<{ id?: number | string }> = [];
+    const { responder, agents, lines } = setup({
+      "session/prompt": (message, agent) => {
+        prompts.push(message);
+        if (prompts.length === 2) {
+          agent.emit({
+            id: message.id,
+            error: {
+              code: -32603,
+              message: `Can't add this prompt to session ${sessionId}: waiting for permission (${marker})`,
+            },
+          });
+        }
+      },
+    });
+    const turn = responder.reply(input);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    await expect(responder.steer(`${marker}_steer`)).resolves.toBe(false);
+    expect(lines().some((line) => line.includes("stage=_session/steering"))).toBe(true);
+    expect(lines().join(" ")).not.toContain(marker);
+
+    agents[0]!.update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "ok" },
+    });
+    agents[0]!.emit({ id: prompts[0]!.id, result: { stopReason: "end_turn" } });
+    await expect(turn).resolves.toEqual({ text: "ok", threadId: sessionId });
+  });
 });

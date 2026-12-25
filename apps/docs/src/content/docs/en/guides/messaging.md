@@ -51,7 +51,7 @@ When an agent is busy, a normal message usually joins its queue and doesn't chan
 3. Click "Steer" to deliver the message as extra input to the current run instead of a queued message.
 4. Check task details to confirm the steer was accepted. Don't assume every Runtime acts on it just because you clicked the button.
 
-The input offers this for running tasks in Claude Code, Codex, OpenCode, omp, the built-in Bee, and your own pi, though what each Runtime actually accepts can differ. Local agents also have an "Auto-steer messages from people" setting, off by default; understand that it changes how a normal send behaves before turning it on.
+The input offers this for running tasks in Claude Code, Codex, OpenCode, omp, agy, the built-in Bee, and your own pi, though what each Runtime actually accepts can differ. Local agents also have an "Auto-steer messages from people" setting, off by default; understand that it changes how a normal send behaves before turning it on.
 
 ![Message handling diagram: a normal send enters the task queue, a supported steer adds to the current run, and attachments finish uploading before sending](/media/codex2/message-flow.svg)
 

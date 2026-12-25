@@ -55,7 +55,7 @@ When an agent is busy, new messages queue by default. Supported runtimes can tak
 2. Say whether you're adding scope or changing direction. Steering does not undo commands or writes that already happened.
 3. To start a separate task instead, use "Stop and do this instead", which stops the current task before handling the new message.
 
-Claude Code, Codex, OpenCode, omp, the built-in Bee, and your own pi support steering, and only for messages sent directly by people. A message bound to a different worktree task line stays queued; steering can't mix two cwds together. See [Task binding](/en/guides/worktrees/).
+Claude Code, Codex, OpenCode, omp, agy, the built-in Bee, and your own pi support steering, and only for messages sent directly by people. A message bound to a different worktree task line stays queued; steering can't mix two cwds together. See [Task binding](/en/guides/worktrees/).
 
 "Auto-steer messages from people" in this computer's settings is off by default. If you turn it on, be more careful to state scope clearly so that an ordinary queued follow-up doesn't unexpectedly change the goal of the running task.
 

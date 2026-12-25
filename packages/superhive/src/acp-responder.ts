@@ -8,6 +8,7 @@ import { omitOversizedUsageLabels } from "./usage.js";
 import { classifyAcp, classifyText } from "./failure.js";
 import {
   AgentCancelledError,
+  AgentExecutionUncertainError,
   AgentNonRetryableError,
   AgentSessionInvalidError,
   AgentUpstreamError,
@@ -161,6 +162,13 @@ export type AcpResponderOptions = {
    * 「不支持」。Qwen Code 每次调完工具都问有没有排队的消息（craft/drainMidTurnQueue），答不上来它会提前结束这一轮
    */
   answerRequest?: (method: string, params: unknown) => unknown;
+  /**
+   * 并发 session/prompt 交接式运行中引导（如 agy 1.6+）：回合进行中发来新的 session/prompt 时，
+   * 不中断正在执行的工具，旧请求立即返回作为接管确认，后续输出与最终回答归新请求；
+   * 若当前正停在权限审批或提问等待，新请求会被干净以 RPC 错误拒绝、原回合不受影响。
+   * 仅在 initialize 未声明 _session/steering 时启用。
+   */
+  promptSteer?: boolean;
 };
 
 export type AcpModelIds = {
@@ -636,6 +644,32 @@ type AgentProcess = {
   dead: boolean;
 };
 
+type AccumulatedUsage = {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  totalInput: number;
+  peakCacheWriteTokens: number;
+  modelCalls: number;
+  /** 仅当每段都上报了 modelCalls 时按累加值计；任一段缺省则退回估算 */
+  hasModelCalls: boolean;
+  segments: number;
+};
+
+type PromptHandoff = {
+  prev: PromptCall;
+  resolve: (accepted: boolean) => void;
+  reject: (error: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
+type PromptCall = {
+  seq: number;
+  done: boolean;
+  handoff?: PromptHandoff | undefined;
+};
+
 type ActiveTurn = {
   process?: AgentProcess;
   sessionId?: string;
@@ -647,7 +681,7 @@ type ActiveTurn = {
    * 这一轮最后被拒的操作（给人看的标题）和谁拒的（按档位直接拒、人没批准）：
    * Agent 被拒后自己结束整轮时（CodeBuddy）据此说明原因
    */
-  rejected?: { what: string; by: "access" | "human" };
+  rejected?: { what: string; by: "access" | "human" } | undefined;
   signal?: AbortSignal | undefined;
   onProgress?: ((progress: string) => void) | undefined;
   onTrace?: ((step: TraceStep) => void) | undefined;
@@ -668,7 +702,7 @@ type ActiveTurn = {
   thinkingStep?: string | undefined;
   /** 思考正文的累积、节流与段数上限 */
   thinking: ThinkingTrace;
-  /** 按工具调用切分的回复片段：最后一个非空片段即最终回答 */
+  /** 按工具调用或引导交接切分的回复片段：最后一个非空片段即最终回答 */
   segments: string[];
   toolTitles: Map<string, string>;
   /**
@@ -676,6 +710,19 @@ type ActiveTurn = {
    * 裁决、给人看的批准单要从这里补上是什么操作、涉及哪些文件
    */
   toolCalls: Map<string, AcpToolCall>;
+  /** 本回合内递增的 session/prompt 序号 */
+  promptSeq: number;
+  /** 当前仍在途的 session/prompt 请求集合（交接式引导期间短暂为 2 个） */
+  prompts: Set<PromptCall>;
+  /** 当前代表本回合主线的 session/prompt */
+  currentPrompt?: PromptCall | undefined;
+  /** 多个并发 prompt 乱序返回时，保留序号最大的终态结果或错误 */
+  finalOutcome?: { seq: number; result: any } | { seq: number; error: Error };
+  /** 串行化并发交接式引导，确保前一次交接落定后再发下一次 */
+  steerChain?: Promise<void> | undefined;
+  /** 累计本回合各段 session/prompt 上报的用量 */
+  usageTotal?: AccumulatedUsage;
+  usageReported: boolean;
   thinkingReported: boolean;
   cancelled: boolean;
   /** 取消回合的原因：没有就是人取消的（AgentCancelledError） */
@@ -835,6 +882,7 @@ export class AcpResponder implements AgentResponder {
         : input.prompt;
 
     return new Promise<AgentReply>((resolve, reject) => {
+      const initial: PromptCall = { seq: 1, done: false };
       const turn: ActiveTurn = {
         process: agent,
         sessionId: session.sessionId,
@@ -850,6 +898,10 @@ export class AcpResponder implements AgentResponder {
         segments: [""],
         toolTitles: new Map(),
         toolCalls: new Map(),
+        promptSeq: 1,
+        prompts: new Set([initial]),
+        currentPrompt: initial,
+        usageReported: false,
         thinkingReported: false,
         cancelled: false,
         settled: false,
@@ -870,44 +922,249 @@ export class AcpResponder implements AgentResponder {
         reject(error);
       };
 
-      this.request(
-        agent,
-        "session/prompt",
-        { sessionId: session.sessionId, prompt: [{ type: "text", text }] },
-        false,
-      ).then(
-        (result) => this.completeTurn(turn, result),
-        (error: Error) =>
-          this.finishTurn(
-            turn,
-            turn.cancelled ? this.cancelledError(turn) : this.classifyPromptError(turn, error),
-            "session/prompt",
-            error,
-          ),
-      );
+      this.sendPrompt(agent, turn, initial, text);
     });
+  }
+
+  private sendPrompt(agent: AgentProcess, turn: ActiveTurn, call: PromptCall, text: string) {
+    this.request(
+      agent,
+      "session/prompt",
+      { sessionId: turn.sessionId, prompt: [{ type: "text", text }] },
+      false,
+    ).then(
+      (result) => this.onPromptResolved(turn, call, result),
+      (error: Error) => this.onPromptRejected(turn, call, error),
+    );
   }
 
   async steer(prompt: string): Promise<boolean> {
     const turn = this.active;
     const agent = this.agent;
     if (!turn || turn.settled || turn.cancelled || !turn.sessionId) return false;
-    if (!agent || agent.dead || !agent.steering || turn.process !== agent) return false;
+    if (!agent || agent.dead || turn.process !== agent) return false;
+    if (agent.steering) {
+      try {
+        const result = await this.request(
+          agent,
+          "_session/steering",
+          { sessionId: turn.sessionId, prompt: [{ type: "text", text: prompt }] },
+          true,
+        );
+        return result?.outcome === "injected";
+      } catch (error) {
+        this.observe("_session/steering", agent, turn.sessionId, error);
+        if (!(error instanceof AcpRpcError)) {
+          this.log(`[hive] ${this.options.label} 注入消息失败：${(error as Error).message}`);
+        }
+        return false;
+      }
+    }
+    if (!this.options.promptSteer) return false;
+    // 串行化交接：同时到达的多条引导按顺序一次只交接一条，避免分不清旧请求交给了哪条新请求
+    const previous = turn.steerChain ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    turn.steerChain = current;
+    await previous;
     try {
-      const result = await this.request(
-        agent,
-        "_session/steering",
-        { sessionId: turn.sessionId, prompt: [{ type: "text", text: prompt }] },
-        true,
+      return await this.steerWithPrompt(agent, turn, prompt);
+    } finally {
+      release();
+      if (turn.steerChain === current) turn.steerChain = undefined;
+    }
+  }
+
+  private steerWithPrompt(agent: AgentProcess, turn: ActiveTurn, prompt: string): Promise<boolean> {
+    if (
+      this.active !== turn ||
+      turn.settled ||
+      turn.cancelled ||
+      !turn.sessionId ||
+      agent.dead ||
+      turn.process !== agent
+    ) {
+      return Promise.resolve(false);
+    }
+    const prev = turn.currentPrompt;
+    if (!prev || prev.done) return Promise.resolve(false);
+
+    const next: PromptCall = { seq: ++turn.promptSeq, done: false };
+    turn.prompts.add(next);
+    return new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!next.handoff) return;
+        this.settleHandoff(
+          next,
+          new AgentExecutionUncertainError(
+            `${this.options.label} 引导请求未在时限内确认；不能将同一消息退回队列重放。`,
+          ),
+        );
+      }, this.requestTimeoutMs);
+      timer.unref?.();
+      next.handoff = { prev, resolve, reject, timer };
+      this.sendPrompt(agent, turn, next, prompt);
+    });
+  }
+
+  private settleHandoff(call: PromptCall, outcome: boolean | Error) {
+    const handoff = call.handoff;
+    if (!handoff) return;
+    call.handoff = undefined;
+    if (handoff.timer) clearTimeout(handoff.timer);
+    if (outcome instanceof Error) handoff.reject(outcome);
+    else handoff.resolve(outcome);
+  }
+
+  private pendingHandoffFrom(turn: ActiveTurn, prev: PromptCall): PromptCall | undefined {
+    for (const candidate of turn.prompts) {
+      if (candidate.handoff?.prev === prev) return candidate;
+    }
+    return undefined;
+  }
+
+  private recordFinalOutcome(
+    turn: ActiveTurn,
+    call: PromptCall,
+    outcome: { result: any } | { error: Error },
+  ) {
+    if (!turn.finalOutcome || call.seq >= turn.finalOutcome.seq) {
+      turn.finalOutcome = { seq: call.seq, ...outcome };
+    }
+  }
+
+  private onPromptResolved(turn: ActiveTurn, call: PromptCall, result: any) {
+    if (turn.settled) return;
+    call.done = true;
+    turn.prompts.delete(call);
+    this.accumulateUsage(turn, result?.usage ?? result?._meta?.usage);
+    this.recordFinalOutcome(turn, call, { result });
+
+    if (call.handoff) {
+      // 极端情况：新请求先于旧请求返回，说明新请求已执行
+      turn.currentPrompt = call;
+      this.settleHandoff(
+        call,
+        turn.cancelled
+          ? new AgentExecutionUncertainError(
+              `${this.options.label} 引导请求与停止并发，无法确认是否已执行。`,
+              { settled: true },
+            )
+          : true,
       );
-      return result?.outcome === "injected";
-    } catch (error) {
+    }
+
+    const next = this.pendingHandoffFrom(turn, call);
+    if (next) {
+      if (!turn.cancelled) {
+        // 标准交接路径：旧请求返回，控制权平滑移交新请求
+        turn.currentPrompt = next;
+        turn.rejected = undefined;
+        this.endThinking(turn);
+        this.sealSegment(turn);
+        this.settleHandoff(next, true);
+      }
+      // 取消中暂不决断 next.handoff，等 next 自己返回或报错后再判定能否安全退回排队
+    } else if (turn.prompts.size > 0 && !turn.cancelled) {
+      // 交接超时后旧请求才返回：仍有新请求在途，封存旧段并切主线给剩余最新请求
+      this.endThinking(turn);
+      this.sealSegment(turn);
+      if (turn.currentPrompt === call) {
+        turn.currentPrompt = [...turn.prompts].at(-1);
+      }
+    }
+
+    if (turn.prompts.size === 0) {
+      this.finishAllPrompts(turn);
+    }
+  }
+
+  private onPromptRejected(turn: ActiveTurn, call: PromptCall, error: Error) {
+    if (turn.settled) return;
+    call.done = true;
+    turn.prompts.delete(call);
+
+    if (call.handoff) {
+      // 引导请求在接管前直接报错（例如正在等权限审批或提问时的 -32603）
+      const prev = call.handoff.prev;
+      const agent = turn.process;
       this.observe("_session/steering", agent, turn.sessionId, error);
       if (!(error instanceof AcpRpcError)) {
-        this.log(`[hive] ${this.options.label} 注入消息失败：${(error as Error).message}`);
+        this.log(`[hive] ${this.options.label} 引导消息失败：${error.message}`);
       }
-      return false;
+      if (error instanceof AcpRpcError) {
+        this.settleHandoff(call, false);
+        if (turn.prompts.size === 0) {
+          this.finishAllPrompts(turn);
+        } else if (!prev.done) {
+          turn.currentPrompt = prev;
+        }
+        return;
+      }
+      this.settleHandoff(
+        call,
+        new AgentExecutionUncertainError(
+          `${this.options.label} 引导请求已发送但未确认是否接收；不能将同一消息退回队列重放。`,
+        ),
+      );
+      this.recordFinalOutcome(turn, call, { error });
+      if (turn.prompts.size === 0) this.finishAllPrompts(turn);
+      return;
     }
+
+    const next = this.pendingHandoffFrom(turn, call);
+    if (next) {
+      // 旧请求在交接期间报错，新请求已在途：不能提前结束回合，移交给新请求
+      this.recordFinalOutcome(turn, call, { error });
+      if (!turn.cancelled) {
+        turn.currentPrompt = next;
+        turn.rejected = undefined;
+        this.endThinking(turn);
+        this.sealSegment(turn);
+        this.settleHandoff(next, true);
+      }
+      if (turn.prompts.size === 0) this.finishAllPrompts(turn);
+      return;
+    }
+
+    // 交接超时后被运行时用 RPC 错误拒收的引导，不覆盖仍在运行的原回合
+    if (turn.prompts.size > 0 && call !== turn.currentPrompt && error instanceof AcpRpcError) {
+      this.observe("_session/steering", turn.process, turn.sessionId, error);
+      return;
+    }
+
+    this.recordFinalOutcome(turn, call, { error });
+    if (turn.prompts.size > 0 && call === turn.currentPrompt) {
+      turn.currentPrompt = [...turn.prompts].at(-1);
+    }
+    if (turn.prompts.size === 0) {
+      this.finishAllPrompts(turn);
+    }
+  }
+
+  private finishAllPrompts(turn: ActiveTurn) {
+    if (turn.settled) return;
+    if (turn.cancelled) {
+      this.finishTurn(turn, this.cancelledError(turn));
+      return;
+    }
+    const outcome = turn.finalOutcome;
+    if (!outcome) {
+      this.finishTurn(turn, new Error(`${this.options.label} 回合异常结束。`));
+      return;
+    }
+    if ("error" in outcome) {
+      this.finishTurn(
+        turn,
+        this.classifyPromptError(turn, outcome.error),
+        "session/prompt",
+        outcome.error,
+      );
+      return;
+    }
+    this.completeTurn(turn, outcome.result);
   }
 
   async close(): Promise<void> {
@@ -978,7 +1235,19 @@ export class AcpResponder implements AgentResponder {
   ) {
     if (turn.settled) return;
     this.endThinking(turn);
+    this.flushUsage(turn);
     turn.settled = true;
+    for (const call of turn.prompts) {
+      if (call.handoff) {
+        this.settleHandoff(
+          call,
+          new AgentExecutionUncertainError(
+            `${this.options.label} 引导请求已发送但未确认是否接收；不能将同一消息退回队列重放。`,
+          ),
+        );
+      }
+    }
+    turn.prompts.clear();
     if (turn.graceTimer) clearTimeout(turn.graceTimer);
     if (this.active === turn) {
       this.active = undefined;
@@ -1015,8 +1284,6 @@ export class AcpResponder implements AgentResponder {
   }
 
   private completeTurn(turn: ActiveTurn, result: any) {
-    // grok 把本轮用量放在 _meta.usage（字段名和 ACP 的 usage 基本一致）
-    this.reportUsage(turn, result?.usage ?? result?._meta?.usage);
     const stopReason = typeof result?.stopReason === "string" ? result.stopReason : "end_turn";
     const label = this.options.label;
     if (turn.cancelled || (stopReason === "cancelled" && turn.signal?.aborted)) {
@@ -1065,11 +1332,11 @@ export class AcpResponder implements AgentResponder {
   }
 
   /**
-   * ACP 的 session/prompt 结果里带本轮总用量（ACP 的 usage 字段；agy 1.5.14 实测 inputTokens 含缓存读写，totalTokens 是输入加输出；
-   * grok 放在 _meta.usage，缓存写叫 cacheCreationTokens、思考叫 reasoningTokens，modelCalls 是确切的请求次数）：
-   * 换成 Hive 的四个互斥的桶报给 Bridge，带上会话当前的模型和思考强度，任务详情里能看到这一轮用的是哪个模型
+   * 累加 ACP 的 session/prompt 返回的用量（ACP 的 usage 字段；agy 1.5.14 实测 inputTokens 含缓存读写，totalTokens 是输入加输出；
+   * grok 放在 _meta.usage，缓存写叫 cacheCreationTokens、思考叫 reasoningTokens，modelCalls 是确切的请求次数）。
+   * 交接式引导时旧请求与新请求会各带一段用量，在回合结束时合并后一次性报给 Bridge。
    */
-  private reportUsage(turn: ActiveTurn, raw: any): void {
+  private accumulateUsage(turn: ActiveTurn, raw: any): void {
     if (!turn.onUsage || !raw || typeof raw !== "object") return;
     const count = (value: unknown) =>
       typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
@@ -1081,22 +1348,53 @@ export class AcpResponder implements AgentResponder {
     // 思考 token 单独报、而且没算进输出时（总数 = 输入 + 输出 + 思考）补进输出
     if (thought && count(raw.totalTokens) === input + output + thought) output += thought;
     if (!input && !output && !cacheRead && !cacheWrite) return;
+    const modelCalls = count(raw.modelCalls);
+    const total = (turn.usageTotal ??= {
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalInput: 0,
+      peakCacheWriteTokens: 0,
+      modelCalls: 0,
+      hasModelCalls: true,
+      segments: 0,
+    });
+    total.inputTokens += Math.max(0, input - cacheRead - cacheWrite);
+    total.cacheReadTokens += cacheRead;
+    total.cacheWriteTokens += cacheWrite;
+    total.outputTokens += output;
+    total.totalInput += input;
+    total.peakCacheWriteTokens = Math.max(total.peakCacheWriteTokens, cacheWrite);
+    if (modelCalls > 0) total.modelCalls += modelCalls;
+    else total.hasModelCalls = false;
+    total.segments += 1;
+  }
+
+  /** 把累计好的本轮用量换成 Hive 的四个互斥桶报给 Bridge，带上会话当前的模型和思考强度 */
+  private flushUsage(turn: ActiveTurn): void {
+    if (turn.usageReported || !turn.onUsage || !turn.usageTotal) return;
+    turn.usageReported = true;
+    const total = turn.usageTotal;
     const agent = turn.process;
     const sessionId = turn.sessionId ?? "";
     const model = agent?.sessionModels.get(sessionId)?.current;
     const effort = agent?.sessionEfforts.get(sessionId)?.current;
-    const requests = count(raw.modelCalls) || turn.toolRounds + 1;
+    const requests =
+      total.hasModelCalls && total.modelCalls > 0
+        ? total.modelCalls
+        : Math.max(turn.toolRounds + 1, total.segments);
     const usage: AgentUsage = {
       ...(model ? { model: this.redact(model) } : {}),
       ...(effort ? { effort: this.redact(effort) } : {}),
-      inputTokens: Math.max(0, input - cacheRead - cacheWrite),
-      cacheReadTokens: cacheRead,
-      cacheWriteTokens: cacheWrite,
-      outputTokens: output,
+      inputTokens: total.inputTokens,
+      cacheReadTokens: total.cacheReadTokens,
+      cacheWriteTokens: total.cacheWriteTokens,
+      outputTokens: total.outputTokens,
       requests,
       // 只有总数，没有每次请求的上下文：按平均值估
-      peakContextTokens: Math.round(input / requests),
-      peakCacheWriteTokens: cacheWrite,
+      peakContextTokens: Math.round(total.totalInput / requests),
+      peakCacheWriteTokens: total.peakCacheWriteTokens,
       firstRequestAt: new Date(turn.promptAt).toISOString(),
       lastRequestAt: new Date().toISOString(),
     };
@@ -1915,22 +2213,7 @@ export class AcpResponder implements AgentResponder {
       case "tool_call": {
         this.endThinking(turn);
         // 工具调用前说的那段话是中途的话，放进执行过程（先过滤内部重试提示，避免噪声进 trace）
-        const rawSaid = turn.segments.at(-1) ?? "";
-        const said = (this.options.sanitizeReply?.(rawSaid) ?? rawSaid).trim();
-        if (said) {
-          const at = new Date().toISOString();
-          this.traceStep(turn, {
-            id: `text:${turn.segments.length}`,
-            kind: "text",
-            text: said,
-            startedAt: at,
-            endedAt: at,
-          });
-          turn.segments.push("");
-        } else if (rawSaid.trim()) {
-          // 这一段只有被过滤掉的内部提示：清空以免污染后续回复
-          turn.segments[turn.segments.length - 1] = "";
-        }
+        this.sealSegment(turn);
         const id = typeof update.toolCallId === "string" ? update.toolCallId : "";
         if (typeof update.title === "string") turn.toolTitles.set(id, update.title);
         if (id && turn.toolCalls.size < 1024) {
@@ -2039,6 +2322,25 @@ export class AcpResponder implements AgentResponder {
       turn.onTrace?.(step);
     } catch {
       // 进度回调异常不影响回合
+    }
+  }
+
+  private sealSegment(turn: ActiveTurn) {
+    const rawSaid = turn.segments.at(-1) ?? "";
+    const said = (this.options.sanitizeReply?.(rawSaid) ?? rawSaid).trim();
+    if (said) {
+      const at = new Date().toISOString();
+      this.traceStep(turn, {
+        id: `text:${turn.segments.length}`,
+        kind: "text",
+        text: said,
+        startedAt: at,
+        endedAt: at,
+      });
+      turn.segments.push("");
+    } else if (rawSaid.trim()) {
+      // 这一段只有被过滤掉的内部提示：清空以免污染后续回复
+      turn.segments[turn.segments.length - 1] = "";
     }
   }
 
