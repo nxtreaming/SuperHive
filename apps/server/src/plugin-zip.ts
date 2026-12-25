@@ -159,10 +159,11 @@ export function extractPluginZip(archive: Buffer): Array<{ path: string; data: B
     if (rawPath.endsWith("/")) continue;
     if (isMacJunk(rawPath)) continue;
 
-    // 拦截 Unix 符号链接
-    const isUnix = versionMadeBy >> 8 === 3;
+    // 拦截 Unix（3）与 macOS/OSX Darwin（19）符号链接
+    const creatorOs = versionMadeBy >> 8;
+    const isPosix = creatorOs === 3 || creatorOs === 19;
     const mode = (externalAttr >>> 16) & 0o170000;
-    if (isUnix && mode === 0o120000) {
+    if (isPosix && mode === 0o120000) {
       throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", `ZIP 不允许包含软链：${rawPath}`);
     }
 

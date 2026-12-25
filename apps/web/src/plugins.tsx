@@ -436,7 +436,11 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
   }, [refresh]);
 
   const loadMarket = useCallback(
-    (forceRefresh = false): Promise<PluginMarketResponse | undefined> => {
+    (
+      forceRefresh = false,
+    ): Promise<
+      { ok: true; market: PluginMarketResponse } | { ok: false; error: string } | undefined
+    > => {
       const seq = ++marketSeq.current;
       setMarketLoading(true);
       setMarketError(undefined);
@@ -445,20 +449,20 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
           if (seq !== marketSeq.current) return undefined;
           setMarket(next);
           setMarketLoading(false);
-          return next;
+          return { ok: true as const, market: next };
         },
         (reason: unknown) => {
           if (seq !== marketSeq.current) return undefined;
           const status = (reason as { status?: number }).status;
-          setMarketError(
+          const text =
             status === 404
               ? t("这台 Server 未启用插件市场（沙箱模式或旧版本）。")
               : reason instanceof Error
                 ? reason.message
-                : String(reason),
-          );
+                : String(reason);
+          setMarketError(text);
           setMarketLoading(false);
-          return undefined;
+          return { ok: false as const, error: text };
         },
       );
     },
@@ -583,9 +587,15 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
 
   const handleCheckUpdates = () => {
     setMessage(undefined);
-    void loadMarket(true).then((next) => {
-      if (!next) return;
-      const count = next.plugins.filter((item) => item.status === "update-available").length;
+    void loadMarket(true).then((result) => {
+      if (!result) return;
+      if (!result.ok) {
+        setMessage({ error: true, text: result.error });
+        return;
+      }
+      const count = result.market.plugins.filter(
+        (item) => item.status === "update-available",
+      ).length;
       setMessage({
         error: false,
         text:

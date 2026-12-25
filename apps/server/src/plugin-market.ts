@@ -216,7 +216,10 @@ export class PluginMarket implements PluginMarketService {
           });
           response = res;
           lastError = undefined;
-          if (RETRYABLE_STATUS.has(res.status) && attempt < 2) continue;
+          if (RETRYABLE_STATUS.has(res.status) && attempt < 2) {
+            await res.body?.cancel().catch(() => undefined);
+            continue;
+          }
           break;
         } catch (error) {
           lastError = error;
@@ -236,10 +239,16 @@ export class PluginMarket implements PluginMarketService {
       }
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => undefined);
         if (!location || hop === MAX_REDIRECTS) {
           throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "插件来源重定向无效或次数过多。");
         }
-        const next = new URL(location, current);
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "插件来源返回了无效的重定向地址。");
+        }
         if (!allowedOrigins.has(next.origin)) {
           throw new PluginError(
             "PLUGIN_MARKET_UNAVAILABLE",
@@ -250,8 +259,15 @@ export class PluginMarket implements PluginMarketService {
         continue;
       }
       if (response.url) {
-        const finalUrl = new URL(response.url);
+        let finalUrl: URL;
+        try {
+          finalUrl = new URL(response.url);
+        } catch {
+          await response.body?.cancel().catch(() => undefined);
+          throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "插件来源响应地址格式异常。");
+        }
         if (!allowedOrigins.has(finalUrl.origin)) {
+          await response.body?.cancel().catch(() => undefined);
           throw new PluginError(
             "PLUGIN_MARKET_UNAVAILABLE",
             `插件来源响应站点异常（${finalUrl.host}），已拦截。`,
@@ -259,18 +275,21 @@ export class PluginMarket implements PluginMarketService {
         }
       }
       if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
         throw new PluginError(
           "PLUGIN_MARKET_NOT_FOUND",
           "找不到对应的仓库、分支或插件文件（404）。",
         );
       }
       if (response.status === 403 || response.status === 429) {
+        await response.body?.cancel().catch(() => undefined);
         throw new PluginError(
           "PLUGIN_MARKET_UNAVAILABLE",
           `访问受限或触发速率限制（HTTP ${response.status}），请稍后再试。`,
         );
       }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         throw new PluginError(
           "PLUGIN_MARKET_UNAVAILABLE",
           `拉取插件内容失败（HTTP ${response.status}）。`,
@@ -278,15 +297,45 @@ export class PluginMarket implements PluginMarketService {
       }
       const declared = Number(response.headers.get("content-length") ?? 0);
       if (Number.isFinite(declared) && declared > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
         throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "远端返回内容超过大小限制。");
       }
+      return this.readResponseWithinLimit(response, maxBytes);
+    }
+    throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "插件请求失败。");
+  }
+
+  /** 按块流式读取响应体，超过上限立即中止流，防止无 Content-Length 的 chunked 响应耗尽内存 */
+  private async readResponseWithinLimit(response: Response, maxBytes: number): Promise<Buffer> {
+    if (!response.body) {
       const data = Buffer.from(await response.arrayBuffer());
       if (data.length > maxBytes) {
         throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "远端返回内容超过大小限制。");
       }
       return data;
     }
-    throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "插件请求失败。");
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", "远端返回内容超过大小限制。");
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } catch (error) {
+      if (error instanceof PluginError) throw error;
+      await reader.cancel().catch(() => undefined);
+      const reason = error instanceof Error ? error.message || error.name : "stream error";
+      throw new PluginError("PLUGIN_MARKET_UNAVAILABLE", `读取插件内容失败（${reason}）。`);
+    }
+    return Buffer.concat(chunks, total);
   }
 
   private getRegistryBytes(url: string, accept: string, maxBytes: number): Promise<Buffer> {
@@ -336,15 +385,18 @@ export class PluginMarket implements PluginMarketService {
 
   /**
    * 全部安装来源共用的静态校验 + 临时目录落盘 + 原子替换管线。
-   * 绝不自动写 `.grants.json` 或 MCP 配置。
+   * 绝不自动写 `.grants.json` 或 MCP 配置；覆盖已安装插件时先强制撤销旧授权与本机 MCP，
+   * 确保无论来源或清单是否变化都严格遵守「下载 / 更新 ≠ 自动启用」。
    */
-  private commitVerifiedFiles(
+  private async commitVerifiedFiles(
     files: Array<{ path: string; data: Buffer }>,
     options: {
       buildSource: (manifest: PluginManifest, manifestSha256: string) => PluginInstallSource;
       verifyManifest?: (manifest: PluginManifest) => void;
+      /** 调用方已提前持有该 pluginId 的 inFlight 锁，避免自我重入冲突 */
+      lockHeld?: boolean;
     },
-  ): PluginInstallResponse {
+  ): Promise<PluginInstallResponse> {
     if (files.length === 0 || files.length > PLUGIN_MARKET_MAX_FILES) {
       throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件文件数量超出安全限制。");
     }
@@ -425,10 +477,12 @@ export class PluginMarket implements PluginMarketService {
       }
     }
 
-    if (this.inFlight.has(manifest.id)) {
-      throw new PluginError("PLUGIN_MARKET_BUSY", "正在安装该插件，请稍候再试。");
+    if (!options.lockHeld) {
+      if (this.inFlight.has(manifest.id)) {
+        throw new PluginError("PLUGIN_MARKET_BUSY", "正在安装该插件，请稍候再试。");
+      }
+      this.inFlight.add(manifest.id);
     }
-    this.inFlight.add(manifest.id);
     try {
       const root = path.resolve(this.registry.dir);
       mkdirSync(root, { recursive: true });
@@ -482,6 +536,11 @@ export class PluginMarket implements PluginMarketService {
           }
           updated = true;
           backup = path.join(root, `.backup-${manifest.id}-${randomUUID()}`);
+        }
+        // 写入/覆盖前强制撤销同 id 旧授权与已写入本机运行时的 MCP 配置（覆盖或残留旧授权均适用），
+        // 确保新代码或新 MCP 绝不会静默沿用旧授权
+        await this.registry.revoke(manifest.id);
+        if (backup) {
           renameSync(target, backup);
         }
         try {
@@ -506,7 +565,7 @@ export class PluginMarket implements PluginMarketService {
       }
       return { plugin: installedPlugin, installedFrom, updated };
     } finally {
-      this.inFlight.delete(manifest.id);
+      if (!options.lockHeld) this.inFlight.delete(manifest.id);
     }
   }
 
@@ -580,76 +639,85 @@ export class PluginMarket implements PluginMarketService {
     ) {
       throw new PluginError("PLUGIN_BUILTIN", "内置插件不能从市场覆盖安装。");
     }
-    let fetched = await this.fetchRegistry(false);
-    let entry = fetched.document.plugins.find((item) => item.id === pluginId);
-    if (!entry && fetched.cached) {
-      fetched = await this.fetchRegistry(true);
-      entry = fetched.document.plugins.find((item) => item.id === pluginId);
+    if (this.inFlight.has(pluginId)) {
+      throw new PluginError("PLUGIN_MARKET_BUSY", "正在安装该插件，请稍候再试。");
     }
-    if (!entry) {
-      throw new PluginError("PLUGIN_MARKET_NOT_FOUND", `插件市场中找不到插件 ${pluginId}。`);
-    }
+    this.inFlight.add(pluginId);
+    try {
+      let fetched = await this.fetchRegistry(false);
+      let entry = fetched.document.plugins.find((item) => item.id === pluginId);
+      if (!entry && fetched.cached) {
+        fetched = await this.fetchRegistry(true);
+        entry = fetched.document.plugins.find((item) => item.id === pluginId);
+      }
+      if (!entry) {
+        throw new PluginError("PLUGIN_MARKET_NOT_FOUND", `插件市场中找不到插件 ${pluginId}。`);
+      }
 
-    const hostVersion = this.registry.hostVersion;
-    if (!satisfiesEngine(hostVersion, entry.engines.superhive)) {
-      throw new PluginError(
-        "PLUGIN_MARKET_INCOMPATIBLE",
-        `插件要求 SuperHive ${entry.engines.superhive}，当前版本是 ${hostVersion}。`,
-      );
-    }
-    if (entry.files.length === 0 || entry.files.length > PLUGIN_MARKET_MAX_FILES) {
-      throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件文件数量超出安全限制。");
-    }
-    const declaredTotal = entry.files.reduce((sum, f) => sum + f.bytes, 0);
-    if (declaredTotal > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
-      throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过安全上限。");
-    }
-
-    const downloaded = await mapLimit(entry.files, DOWNLOAD_CONCURRENCY, async (file) => {
-      const url = this.buildFileUrl(entry, file.path);
-      const data = await this.getRegistryBytes(url, "*/*", PLUGIN_MARKET_MAX_FILE_BYTES);
-      if (data.length !== file.bytes) {
+      const hostVersion = this.registry.hostVersion;
+      if (!satisfiesEngine(hostVersion, entry.engines.superhive)) {
         throw new PluginError(
-          "PLUGIN_MARKET_INTEGRITY_FAILED",
-          `文件 ${file.path} 大小与索引不一致，已中止安装。`,
+          "PLUGIN_MARKET_INCOMPATIBLE",
+          `插件要求 SuperHive ${entry.engines.superhive}，当前版本是 ${hostVersion}。`,
         );
       }
-      if (sha256Hex(data) !== file.sha256) {
-        throw new PluginError(
-          "PLUGIN_MARKET_INTEGRITY_FAILED",
-          `文件 ${file.path} 的 SHA-256 校验未通过，已中止安装。`,
-        );
+      if (entry.files.length === 0 || entry.files.length > PLUGIN_MARKET_MAX_FILES) {
+        throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件文件数量超出安全限制。");
       }
-      return { path: file.path, data };
-    });
+      const declaredTotal = entry.files.reduce((sum, f) => sum + f.bytes, 0);
+      if (declaredTotal > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
+        throw new PluginError("PLUGIN_MARKET_INTEGRITY_FAILED", "插件总大小超过安全上限。");
+      }
 
-    return this.commitVerifiedFiles(downloaded, {
-      verifyManifest: (manifest) => {
-        if (manifest.id !== entry.id || manifest.version !== entry.version) {
+      const downloaded = await mapLimit(entry.files, DOWNLOAD_CONCURRENCY, async (file) => {
+        const url = this.buildFileUrl(entry, file.path);
+        const data = await this.getRegistryBytes(url, "*/*", PLUGIN_MARKET_MAX_FILE_BYTES);
+        if (data.length !== file.bytes) {
           throw new PluginError(
             "PLUGIN_MARKET_INTEGRITY_FAILED",
-            "下载的插件清单 id 或版本号与市场索引不一致。",
+            `文件 ${file.path} 大小与索引不一致，已中止安装。`,
           );
         }
-        if (!sameStringSet(manifest.permissions, entry.permissions)) {
+        if (sha256Hex(data) !== file.sha256) {
           throw new PluginError(
             "PLUGIN_MARKET_INTEGRITY_FAILED",
-            "插件清单申请的权限与市场索引不一致，已中止安装。",
+            `文件 ${file.path} 的 SHA-256 校验未通过，已中止安装。`,
           );
         }
-      },
-      buildSource: (manifest, manifestSha256) => ({
-        kind: "registry",
-        registryUrl: this.registryUrl,
-        repository: fetched.document.repository,
-        branch: fetched.document.defaultBranch,
-        pluginId: entry.id,
-        path: entry.path,
-        version: manifest.version,
-        manifestSha256,
-        installedAt: new Date(this.now()).toISOString(),
-      }),
-    });
+        return { path: file.path, data };
+      });
+
+      return await this.commitVerifiedFiles(downloaded, {
+        lockHeld: true,
+        verifyManifest: (manifest) => {
+          if (manifest.id !== entry.id || manifest.version !== entry.version) {
+            throw new PluginError(
+              "PLUGIN_MARKET_INTEGRITY_FAILED",
+              "下载的插件清单 id 或版本号与市场索引不一致。",
+            );
+          }
+          if (!sameStringSet(manifest.permissions, entry.permissions)) {
+            throw new PluginError(
+              "PLUGIN_MARKET_INTEGRITY_FAILED",
+              "插件清单申请的权限与市场索引不一致，已中止安装。",
+            );
+          }
+        },
+        buildSource: (manifest, manifestSha256) => ({
+          kind: "registry",
+          registryUrl: this.registryUrl,
+          repository: fetched.document.repository,
+          branch: fetched.document.defaultBranch,
+          pluginId: entry.id,
+          path: entry.path,
+          version: manifest.version,
+          manifestSha256,
+          installedAt: new Date(this.now()).toISOString(),
+        }),
+      });
+    } finally {
+      this.inFlight.delete(pluginId);
+    }
   }
 
   /** Phase 2：从任意公开 GitHub 仓库或子目录导入（Tree API + Git blob SHA-1 核验） */

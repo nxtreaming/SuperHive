@@ -631,6 +631,18 @@ describe("设置 · 插件", () => {
     });
     await waitFor(() => expect(api.importPluginZip).toHaveBeenCalledWith(zipFile));
   });
+
+  it("在「已安装」页签点击「检查更新」失败时在状态栏直接提示错误", async () => {
+    const api = settingsApi([localPlugin({ state: "enabled", mcpServers: [] })]);
+    api.pluginMarket.mockRejectedValue(new Error("无法连接插件来源（ECONNREFUSED）。"));
+    render(<PluginsSettingsPanel api={api} />);
+    await screen.findByText("骰子");
+
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("无法连接插件来源（ECONNREFUSED）。");
+    expect(status.className).toContain("error");
+  });
 });
 
 it("pins a single panel and keeps sibling panels and legacy plugins reachable", () => {

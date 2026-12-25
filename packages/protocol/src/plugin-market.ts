@@ -267,9 +267,15 @@ export function parseGitHubPluginSpec(raw: string): ParsedGitHubPluginSpec | und
 
     const kind = segments[2];
     if ((kind === "tree" || kind === "blob") && segments.length >= 4) {
-      const ref = decodeURIComponent(segments[3]!);
+      let ref: string;
+      let rest: string[];
+      try {
+        ref = decodeURIComponent(segments[3]!);
+        rest = segments.slice(4).map((part) => decodeURIComponent(part));
+      } catch {
+        return undefined;
+      }
       if (!isSafeGitHubRef(ref)) return undefined;
-      let rest = segments.slice(4).map((part) => decodeURIComponent(part));
       if (kind === "blob" && rest.at(-1) === "superhive-plugin.json") {
         rest = rest.slice(0, -1);
       }

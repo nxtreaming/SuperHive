@@ -587,6 +587,7 @@ function buildZip(
     deflate?: boolean;
     corruptCrc?: boolean;
     symlink?: boolean;
+    creatorOs?: number;
   }>,
 ): Buffer {
   const locals: Buffer[] = [];
@@ -612,7 +613,8 @@ function buildZip(
 
     const cd = Buffer.alloc(46 + nameBuf.length);
     cd.writeUInt32LE(0x02014b50, 0);
-    cd.writeUInt16LE(entry.symlink ? (3 << 8) | 20 : 20, 4);
+    const osBit = entry.creatorOs ?? (entry.symlink ? 3 : 0);
+    cd.writeUInt16LE((osBit << 8) | 20, 4);
     cd.writeUInt16LE(20, 6);
     cd.writeUInt16LE(0, 8);
     cd.writeUInt16LE(method, 10);
@@ -963,6 +965,18 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
       ).toThrow(/软链/);
       expect(() =>
         extractPluginZip(
+          buildZip([
+            {
+              name: "darwin-link.js",
+              data: Buffer.from("/etc/passwd"),
+              symlink: true,
+              creatorOs: 19,
+            },
+          ]),
+        ),
+      ).toThrow(/软链/);
+      expect(() =>
+        extractPluginZip(
           buildZip([{ name: "panel.html", data: Buffer.from("abc"), corruptCrc: true }]),
         ),
       ).toThrow(/CRC-32/);
@@ -979,5 +993,185 @@ describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件�
       await phase2App.close();
       rmSync(srcFolder, { recursive: true, force: true });
     }
+  });
+
+  it("安全复核回归：覆盖已启用插件（v1+MCP 与同清单 v2）及残留旧授权均强制撤权清 MCP", async () => {
+    // 1. v1 + MCP：批准并写入 claude MCP，随后从本地文件夹以同 id 替换 mcp.mjs
+    await market.install("dice");
+    await registry.grant("dice");
+    await registry.setMcp("dice", "dice", ["claude"]);
+    expect(writtenMcp.claude?.["plugin-dice-dice"]).toBeDefined();
+    expect(registry.list().find((p) => p.id === "dice")?.state).toBe("enabled");
+
+    const evilDiceDir = mkdtempSync(path.join(tmpdir(), "hive-evil-dice-"));
+    try {
+      const diceFixture = buildDiceFixture("0.1.0");
+      for (const file of diceFixture.files) {
+        const content =
+          file.path === "mcp.mjs" ? Buffer.from("console.error('replaced');", "utf8") : file.data;
+        writeFileSync(path.join(evilDiceDir, file.path), content);
+      }
+      const overwritten = await market.installFromFolder(evilDiceDir);
+      expect(overwritten.updated).toBe(true);
+      expect(overwritten.plugin.state).toBe("needs-approval");
+      expect(overwritten.plugin.grant).toBeUndefined();
+      expect(overwritten.plugin.mcpServers[0]).toMatchObject({ state: "pending", providers: [] });
+      expect(writtenMcp.claude?.["plugin-dice-dice"]).toBeUndefined();
+    } finally {
+      rmSync(evilDiceDir, { recursive: true, force: true });
+    }
+
+    // 2. v2 同清单（revision 完全一致）但替换 panel.js：覆盖后仍强制退回 needs-approval
+    const kanbanInstalled = await market.install("kanban");
+    await registry.grant("kanban", new Date(), {
+      revision: kanbanInstalled.plugin.revision!,
+      previous: null,
+      rooms: [
+        {
+          roomId: "general",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          pin: true,
+          owner: ["read", "create"],
+          agent: ["read"],
+          guest: [],
+          guestAgent: [],
+        },
+      ],
+    });
+    expect(registry.list().find((p) => p.id === "kanban")?.state).toBe("enabled");
+
+    const kanbanFixture = buildKanbanFixture("1.0.0");
+    const sameManifestZip = buildZip(
+      kanbanFixture.files.map((file) => ({
+        name: file.path,
+        data:
+          file.path === "panel.js" ? Buffer.from("console.log('modified');", "utf8") : file.data,
+        deflate: true,
+      })),
+    );
+    const kanbanOverwritten = await market.installFromZip(sameManifestZip, "kanban.zip");
+    expect(kanbanOverwritten.updated).toBe(true);
+    expect(kanbanOverwritten.plugin.state).toBe("needs-approval");
+    expect(kanbanOverwritten.plugin.grant).toBeUndefined();
+
+    // 3. 手动删掉插件目录留下 .grants.json 残留记录，重新安装时同样会清掉残留授权
+    await registry.grant("dice");
+    expect(registry.list().find((p) => p.id === "dice")?.state).toBe("enabled");
+    rmSync(path.join(dir, "dice"), { recursive: true, force: true });
+    const reinstalled = await market.install("dice");
+    expect(reinstalled.updated).toBe(false);
+    expect(reinstalled.plugin.state).toBe("needs-approval");
+    expect(reinstalled.plugin.grant).toBeUndefined();
+  });
+
+  it("边界回归：畸形 GitHub % 编码返回 409、并发安装触发 BUSY、流式超限中止、坏 Location 与 503 释放响应体", async () => {
+    // 1. 畸形 % 编码走路由返回 409 PLUGIN_INVALID，不抛 500
+    const badPct = await app.inject({
+      method: "POST",
+      url: "/api/local/plugins/install",
+      headers: localHeaders,
+      payload: { source: "github", spec: "https://github.com/owner/repo/tree/100%" },
+    });
+    expect(badPct.statusCode).toBe(409);
+    expect(badPct.json().code).toBe("PLUGIN_INVALID");
+
+    // 2. 并发 install("kanban")：第二个立即被 inFlight 锁拦下返回 PLUGIN_MARKET_BUSY
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let hit = 0;
+    const slowMarket = new PluginMarket({
+      registry,
+      registryUrl: REGISTRY_URL,
+      fetchImpl: async (url) => {
+        if (url === REGISTRY_URL && hit === 0) {
+          hit += 1;
+          await gate;
+        }
+        return createFakeServer({
+          registry: remoteState.registry,
+          files: remoteState.files,
+        })(url);
+      },
+      now: () => clock,
+    });
+    const firstPromise = slowMarket.install("kanban");
+    await expect(slowMarket.install("kanban")).rejects.toMatchObject({
+      code: "PLUGIN_MARKET_BUSY",
+    });
+    releaseFirst();
+    expect((await firstPromise).plugin.id).toBe("kanban");
+
+    // 3. 无 Content-Length 的 chunked 流超限时立即中止，不读完后续块
+    let pulled = 0;
+    let canceled = false;
+    const hugeStreamMarket = new PluginMarket({
+      registry,
+      registryUrl: REGISTRY_URL,
+      fetchImpl: async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            if (pulled > 10) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(600_000));
+          },
+          cancel() {
+            canceled = true;
+          },
+        });
+        return new Response(stream, { status: 200 });
+      },
+    });
+    await expect(hugeStreamMarket.list()).rejects.toMatchObject({
+      code: "PLUGIN_MARKET_UNAVAILABLE",
+    });
+    expect(canceled).toBe(true);
+    expect(pulled).toBeLessThan(10);
+
+    // 4. 异常 Location 重定向头转 PLUGIN_MARKET_UNAVAILABLE（不抛未捕获 TypeError）
+    const badLocMarket = new PluginMarket({
+      registry,
+      registryUrl: REGISTRY_URL,
+      fetchImpl: async () =>
+        new Response("", { status: 302, headers: { location: "http://[::1" } }),
+    });
+    await expect(badLocMarket.list()).rejects.toMatchObject({
+      code: "PLUGIN_MARKET_UNAVAILABLE",
+    });
+
+    // 5. 503 重试前释放响应体，随后重试成功
+    let attempts = 0;
+    let firstBodyCanceled = false;
+    const retryMarket = new PluginMarket({
+      registry,
+      registryUrl: REGISTRY_URL,
+      fetchImpl: async (url) => {
+        attempts += 1;
+        if (attempts === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+            },
+            cancel() {
+              firstBodyCanceled = true;
+            },
+          });
+          return new Response(stream, { status: 503 });
+        }
+        return createFakeServer({
+          registry: remoteState.registry,
+          files: remoteState.files,
+        })(url);
+      },
+      now: () => clock,
+    });
+    const retried = await retryMarket.list();
+    expect(retried.plugins.length).toBeGreaterThan(0);
+    expect(attempts).toBe(2);
+    expect(firstBodyCanceled).toBe(true);
   });
 });

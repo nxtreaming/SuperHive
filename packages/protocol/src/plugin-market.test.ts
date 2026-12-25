@@ -144,6 +144,10 @@ describe("plugin-market protocol", () => {
     expect(parseGitHubPluginSpec("alice/repo/../escape")).toBeUndefined();
     expect(parseGitHubPluginSpec("alice/repo/.hidden")).toBeUndefined();
     expect(parseGitHubPluginSpec("alice/repo@--bad")).toBeUndefined();
+    expect(parseGitHubPluginSpec("https://github.com/owner/repo/tree/100%")).toBeUndefined();
+    expect(
+      parseGitHubPluginSpec("https://github.com/owner/repo/tree/main/%E0%A4%A"),
+    ).toBeUndefined();
   });
 
   it("compares semver versions including prereleases", () => {
