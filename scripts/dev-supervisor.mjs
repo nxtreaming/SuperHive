@@ -915,6 +915,7 @@ export async function main() {
     webPort,
     viteId,
     repoRoot,
+    dataDir: data.dir,
     pid: Number(process.env.HIVE_DEV_LAUNCHER_PID) || process.pid,
   });
   const otherDev = marker.heldByOther();
@@ -986,7 +987,23 @@ export async function main() {
   });
   supervisor.adopt(orphan);
   marker.update({ generation: supervisor.generation });
-  supervisor.on("status", (status) => marker.update(status));
+  let printedLocalUrl = false;
+  supervisor.on("status", (status) => {
+    marker.update(status);
+    if (!printedLocalUrl && status.state === "ready") {
+      try {
+        const secret = fs.readFileSync(path.join(data.dir, "local-secret"), "utf8").trim();
+        if (secret) {
+          printedLocalUrl = true;
+          console.log(
+            `[dev] 本机房主入口：http://localhost:${webPort}/#local=${encodeURIComponent(secret)}`,
+          );
+        }
+      } catch {
+        // 首次尚未写入或被禁用时忽略
+      }
+    }
+  });
   marker.start();
   // Windows 上的 pnpm.cmd 由 startProcess 解析成 node + pnpm.cjs 直接运行
   const pnpm = "pnpm";
@@ -1132,7 +1149,7 @@ export async function main() {
           ...process.env,
           HIVE_DEV_VITE_ID: viteId,
           ...(port !== DESKTOP_PORT && !process.env.VITE_HIVE_SERVER
-            ? { VITE_HIVE_SERVER: `http://127.0.0.1:${port}` }
+            ? { VITE_HIVE_SERVER_PORT: String(port) }
             : {}),
         },
       },

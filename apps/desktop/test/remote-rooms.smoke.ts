@@ -58,6 +58,8 @@ test.beforeAll(async () => {
       HIVE_DATABASE: path.join(remoteDir, "hive.sqlite"),
       HIVE_STATIC_DIR: path.join(superhive, "web"),
       HIVE_LOCAL_AGENTS: "0",
+      // 模拟的「对方 Hive」在这个用例里刻意以本机裸地址按房主身份打开；本机桌面端自己的 Hive 仍走默认密钥鉴权
+      HIVE_TRUST_LOOPBACK: "1",
     }),
     stdio: "ignore",
   });

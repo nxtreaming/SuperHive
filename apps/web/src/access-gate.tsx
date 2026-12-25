@@ -177,7 +177,7 @@ export function AccessGate() {
       const localHash = parseLocalHash(window.location.hash);
       const login = new URLSearchParams(window.location.search).get("login") ?? undefined;
       const setup = new URLSearchParams(window.location.search).get("setup") ?? undefined;
-      const guestToken = localStorage.getItem(GUEST_TOKEN_KEY) ?? undefined;
+      let guestToken = localStorage.getItem(GUEST_TOKEN_KEY) ?? undefined;
       let ownerToken = localStorage.getItem(OWNER_TOKEN_KEY) ?? undefined;
       try {
         // 本机启动链接带来的 #local=<密钥>：立刻从地址栏清掉，再 POST 换成 HttpOnly cookie
@@ -192,7 +192,9 @@ export function AccessGate() {
             .catch(() => false);
           if (reevaluate.current) return;
           if (exchanged) {
+            localStorage.removeItem(GUEST_TOKEN_KEY);
             localStorage.removeItem(OWNER_TOKEN_KEY);
+            guestToken = undefined;
             ownerToken = undefined;
           }
         }
@@ -945,7 +947,7 @@ function NoAccess({
   const localHint = isLocalBrowserHost(window.location.hostname) ? (
     <p className="fine-print access-owner-hint">
       {t(
-        "在这台电脑上运行 `hive open` 可直接以房主身份打开；或用启动日志里的一次性链接设置房主密码",
+        "在桌面端「文件 → 在浏览器中打开」或命令行运行 hive open，可直接以房主身份打开；也可以用启动日志里的一次性链接设置房主密码",
       )}
     </p>
   ) : null;

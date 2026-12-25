@@ -1269,15 +1269,45 @@ describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopbac
         await app.inject({ url: "/api/access", remoteAddress: "127.0.0.1", headers: cookieHeader })
       ).json(),
     ).toMatchObject({ role: "owner", joinToken: "test-token" });
+    const sessionOwnerToken = (
+      await app.inject({
+        url: "/api/local/session",
+        remoteAddress: "127.0.0.1",
+        headers: cookieHeader,
+      })
+    ).json().ownerToken as string;
+    // /api/local/session 下发的 ownerToken 是每次启动生成的临时令牌，绝不泄露磁盘持久化 localSecret
+    expect(sessionOwnerToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(sessionOwnerToken).not.toBe(localSecret);
     expect(
       (
         await app.inject({
-          url: "/api/local/session",
+          url: "/api/local/agents",
           remoteAddress: "127.0.0.1",
-          headers: cookieHeader,
+          headers: { "x-hive-owner": sessionOwnerToken },
         })
-      ).json().ownerToken,
-    ).toBe(localSecret);
+      ).statusCode,
+    ).toBe(200);
+    // 临时 ownerToken 不能用于 /api/local/exchange 换取长期 cookie，也不能直接冒充 hive_local cookie
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: "/api/local/exchange",
+          remoteAddress: "127.0.0.1",
+          payload: { secret: sessionOwnerToken },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          url: "/api/local/agents",
+          remoteAddress: "127.0.0.1",
+          headers: { cookie: `hive_local=${sessionOwnerToken}` },
+        })
+      ).statusCode,
+    ).toBe(401);
     expect(
       (
         await app.inject({
@@ -1308,8 +1338,8 @@ describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopbac
       ).statusCode,
     ).toBe(403);
 
-    // 6. 连续错误尝试达到上限后触发 429 限速，过窗口恢复
-    for (let i = 0; i < 9; i++) {
+    // 6. 连续错误尝试达到上限后触发 429 限速，过窗口恢复（前面已累计 2 次失败，再失败 8 次达到上限 10 次）
+    for (let i = 0; i < 8; i++) {
       const attempt = await app.inject({
         method: "POST",
         url: "/api/local/exchange",
@@ -1416,10 +1446,19 @@ describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopbac
       });
       expect(ex.statusCode).toBe(200);
       expect(String(ex.headers["set-cookie"])).toContain("Max-Age=31536000");
+      const session1Token = (
+        await app1.inject({
+          url: "/api/local/session",
+          remoteAddress: "127.0.0.1",
+          headers: { cookie: `hive_local=${secret1}` },
+        })
+      ).json().ownerToken as string;
+      expect(session1Token).toMatch(/^[0-9a-f]{64}$/);
+      expect(session1Token).not.toBe(secret1);
       await app1.close();
       close = undefined;
 
-      // 第二次在同一个数据目录启动：沿用同一个密钥，旧 cookie 仍然有效
+      // 第二次在同一个数据目录启动：沿用同一个密钥，旧 cookie 仍然有效；临时 ownerToken 每次启动重新生成
       const { app: app2 } = await startLocal({ databasePath: dbPath });
       expect(readFileSync(secretPath, "utf8").trim()).toBe(secret1);
       const cookieHeader = { cookie: `hive_local=${secret1}` };
@@ -1437,15 +1476,34 @@ describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopbac
           await app2.inject({ url: "/api/meta", remoteAddress: "127.0.0.1", headers: cookieHeader })
         ).json().joinToken,
       ).toBe("test-token");
+      const session2Token = (
+        await app2.inject({
+          url: "/api/local/session",
+          remoteAddress: "127.0.0.1",
+          headers: cookieHeader,
+        })
+      ).json().ownerToken as string;
+      expect(session2Token).toMatch(/^[0-9a-f]{64}$/);
+      expect(session2Token).not.toBe(secret1);
+      expect(session2Token).not.toBe(session1Token);
       expect(
         (
           await app2.inject({
-            url: "/api/local/session",
+            url: "/api/local/agents",
             remoteAddress: "127.0.0.1",
-            headers: cookieHeader,
+            headers: { "x-hive-owner": session2Token },
           })
-        ).json().ownerToken,
-      ).toBe(secret1);
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await app2.inject({
+            url: "/api/local/agents",
+            remoteAddress: "127.0.0.1",
+            headers: { "x-hive-owner": session1Token },
+          })
+        ).statusCode,
+      ).toBe(401);
       expect(
         (
           await app2.inject({

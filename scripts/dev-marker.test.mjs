@@ -53,6 +53,7 @@ test("marker records the launcher, follows supervisor state and refreshes its he
   const marker = new DevPortMarker({
     port: 8787,
     repoRoot: "/repo",
+    dataDir: "/tmp/hive-data",
     pid: 4242,
     supervisorPid: process.pid,
     file,
@@ -64,8 +65,20 @@ test("marker records the launcher, follows supervisor state and refreshes its he
   t.after(() => marker.remove());
   let record = readDevMarker(file);
   assert.deepEqual(
-    { pid: record.pid, supervisorPid: record.supervisorPid, port: record.port, repo: record.repo },
-    { pid: 4242, supervisorPid: process.pid, port: 8787, repo: "/repo" },
+    {
+      pid: record.pid,
+      supervisorPid: record.supervisorPid,
+      port: record.port,
+      repo: record.repo,
+      dataDir: record.dataDir,
+    },
+    {
+      pid: 4242,
+      supervisorPid: process.pid,
+      port: 8787,
+      repo: "/repo",
+      dataDir: "/tmp/hive-data",
+    },
   );
   assert.equal(record.state, "building");
   assert.equal(record.generation, 7);

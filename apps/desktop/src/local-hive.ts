@@ -16,6 +16,13 @@ export type FetchLike = (
   },
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
+/** 给浏览器打开本机页面时拼上 `#local=<密钥>`，让浏览器立刻换成本机 HttpOnly cookie */
+export function localBrowserUrl(origin: string, secret: string | undefined): string {
+  const trimmed = secret?.trim();
+  if (!trimmed) return origin;
+  return `${origin.replace(/\/$/, "")}/#local=${encodeURIComponent(trimmed)}`;
+}
+
 /** GET 一个 /api/local 接口，返回 JSON；没有地址、本机会话关着、请求失败或超时都是 undefined */
 export type LocalHiveGet = (pathname: string) => Promise<unknown>;
 

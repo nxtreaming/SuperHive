@@ -44,9 +44,9 @@ Server 判断「这是不是 Server 所在电脑上的房主」时，只看网�
 ### Server（`apps/server`）
 
 - `local-access.ts`：新增 `checkLocalOwnerRequest`（网络本机 + 有效凭据）、`ensureLocalSecret` / `readLocalSecret` / `writeLocalSecret`；凭据比较用 `timingSafeEqual`。
-- 凭据有两种形式，任一即可：
-  - Cookie `hive_local`：`HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`（1 年），https 下加 `Secure`；
-  - 请求头 `X-Hive-Owner: <本机密钥>`（CLI、桌面端、脚本用）。
+- 凭据与令牌分层：
+  - 持久化本机密钥 `local-secret` 用于 `hive_local` Cookie（`HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`，https 下加 `Secure`）、`POST /api/local/exchange` 以及桌面端 / CLI 的 `X-Hive-Owner` 请求头；
+  - `/api/local/session` 与 `/api/local/update/session` 下发给前端 JS 的 `ownerToken` 改为每次启动随机生成的临时令牌，绝不把磁盘持久化 `local-secret` 暴露给前端 JS，也不能用它调用 `/api/local/exchange` 换取长期 Cookie；`/api/local/*` 与 `/remote/*` 同时接受本机临时 `ownerToken` 与持久化 `local-secret`。
 - 新接口 `POST /api/local/exchange`，body `{ "secret": "..." }`：本机密钥换 Cookie。
   - 密钥不对回 401；不是本机网络或带转发头回 403；
   - 按来源 IP 限流，10 分钟内失败 10 次后回 429（`LOCAL_EXCHANGE_RATE_LIMITED`）。
@@ -63,14 +63,19 @@ Server 判断「这是不是 Server 所在电脑上的房主」时，只看网�
 
 ### 网页（`apps/web`）
 
-- 启动时读取 `#local=<密钥>`，先把它从地址栏清掉，再调 `/api/local/exchange` 换成 Cookie，之后请求都带 `credentials: "include"`。
-- 本机打开但没有凭据时，登录页提示「在这台电脑上运行 `hive open` 可直接以房主身份打开」，也可以用房主密码或房主接入令牌登录。
+- 启动时读取 `#local=<密钥>`，先把它从地址栏清掉，再调 `/api/local/exchange` 换成 Cookie（兑换成功后同时清掉浏览器里可能残留的旧房主令牌和访客令牌），之后请求都带 `credentials: "include"`。
+- 本机打开但没有凭据时，登录页提示在桌面端「文件 → 在浏览器中打开」或命令行运行 `hive open` 直接以房主身份打开，也可以用房主密码或房主接入令牌登录。
 - 本机会话的 `ownerToken` 失效（401）时自动重新拉取会话。
 
 ### 桌面端（`apps/desktop`）
 
-- 启动内置 Server 后读取 `local-secret`，用 `session.cookies.set` 预先写好 `hive_local` Cookie，用户无感。
+- 启动内置或连接已有 Server（含 `pnpm dev`）后读取对应数据目录的 `local-secret`，用 `session.cookies.set` 预先写好 `hive_local` Cookie，用户无感；菜单「文件 → 在浏览器中打开」同样附带 `#local=<密钥>`。
 - 退出前的影响检查、文件选择器、房间工作区等直接调本机接口的地方，都带上本机密钥。
+
+### 开发工具与沙箱（`scripts`）
+
+- `pnpm dev` 自定义 `HIVE_PORT` 时通过 `VITE_HIVE_SERVER_PORT` 保持与页面同主机名（避免 `localhost` 调 `127.0.0.1` 触发 `SameSite=Strict` 跨站失效），并在就绪后打印带 `#local=<密钥>` 的本机房主入口。
+- `pnpm preview:sandbox` 只监听 `127.0.0.1` 且使用脱敏临时库，自动开启 `HIVE_TRUST_LOOPBACK=1` 以便本地 UI 预览与 `scripts/screenshot.mjs` 无障碍运行。
 
 ### 兼容开关：`--trust-loopback`
 
@@ -100,7 +105,7 @@ Server 判断「这是不是 Server 所在电脑上的房主」时，只看网�
 修复后，经代理访问的房主只能靠房主密码、扫码或接入令牌登录，这几样都在「在其他设备登录」里设置。但这个入口原来只在本机 Agent 开着时才显示，服务端只跑 Server（`--no-local-agents`、`HIVE_LOCAL_AGENTS=0`、云服务器、沙箱）时房主找不到它，也就没法设密码或拿令牌。同一 PR 里一并拆开：
 
 - Server：`owner-devices`（列表、退出、全部退出、扫码配对）、`owner-token`、`owner-password`、`public-url` 这些接口在本机 Agent 关着时不再直接回 404，但仍按上面的「网络本机 + 凭据」或房主设备令牌（`hod_`）鉴权；`/api/local/session` 在本机 Agent 关着时下发的 `owner` 带上设备的 `deviceId`。
-- 网页：头像菜单「在其他设备登录」、设置里的「设备」页、状态栏的房主密码提示改为按房主身份显示；「Agent 运行时」「插件」和本机 Agent 管理仍只在本机 Agent 开着时出现。
+- 网页：头像菜单「在其他设备登录」、设置里的「设备」「插件」页、状态栏的房主密码提示改为按房主身份（`ownerAccess`）显示；「Agent 运行时」和本机 Agent 管理仍只在本机 Agent 开着时出现。
 - 测试：覆盖本机 Agent 关着时，本机房主（密钥头 / Cookie）和房主设备放行，无凭据本机请求、带转发头、远端 IP、跨站 `Origin`、`joinToken` 原文、访客令牌都被拒，本机 Agent 接口仍回 404。
 
 ## 测试

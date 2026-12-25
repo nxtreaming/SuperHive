@@ -1321,7 +1321,12 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
     seed.close();
     try {
       const { app, join, port } = await startRoom(undefined, undefined, true, { databasePath });
-      const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json();
+      const { ownerToken } = (
+        await app.inject({
+          url: "/api/local/session",
+          headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+        })
+      ).json();
       const headers = { authorization: "Bearer test-token", "x-hive-owner": ownerToken };
       const rooms = async (name: string) =>
         (
@@ -1420,7 +1425,12 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
     const { peer: owner } = await join("owner", "human");
     const { peer, snapshot } = await join("remote", "agent");
     if (snapshot.type !== "room.snapshot") throw new Error();
-    const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json().owner;
+    const { ownerToken } = (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json().owner;
     const headers = { authorization: "Bearer test-token", "x-hive-owner": ownerToken };
     const update = (payload: object) =>
       app.inject({ method: "PATCH", url: "/api/rooms/general", headers, payload });

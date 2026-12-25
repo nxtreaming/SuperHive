@@ -101,7 +101,7 @@ import {
 import { keychainSwitches } from "./keychain.js";
 import { createPickFilesHandler, createWorkspaceLookup, readPickedFiles } from "./file-picker.js";
 import { createPickFolderHandler } from "./folder-picker.js";
-import { createLocalHiveGet, createLocalHiveRequest } from "./local-hive.js";
+import { createLocalHiveGet, createLocalHiveRequest, localBrowserUrl } from "./local-hive.js";
 import { GuestRoomsSync } from "./guest-rooms-sync.js";
 import { busyAgentNames, RestartGate } from "./restart-gate.js";
 import {
@@ -2764,8 +2764,10 @@ function runApp(): void {
     });
     if (found.kind === "existing") {
       if (found.state?.dataDir) secretDataDir = found.state.dataDir;
-      else if (found.source === "dev") setDevSecretDir(found.dev?.repo);
-      else secretDataDir = dataDir;
+      else if (found.source === "dev") {
+        if (found.dev?.dataDir) secretDataDir = found.dev.dataDir;
+        else setDevSecretDir(found.dev?.repo);
+      } else secretDataDir = dataDir;
       onPhase("connecting");
       console.log(`[superhive-desktop] ${t("connectedExisting", { origin: found.origin })}`);
       serverInfo = {
@@ -3138,8 +3140,7 @@ function runApp(): void {
     void syncLocalCookie(window, origin).then((cookieReady) => {
       if (window.isDestroyed()) return;
       const secret = !cookieReady ? readConnectedLocalSecret() : undefined;
-      const target = secret ? `${page}/#local=${encodeURIComponent(secret)}` : page;
-      void window.loadURL(target).catch(() => undefined);
+      void window.loadURL(localBrowserUrl(page, secret)).catch(() => undefined);
     });
   }
 
@@ -3235,7 +3236,9 @@ function runApp(): void {
           {
             label: t("openInBrowser"),
             enabled: Boolean(allowedOrigin),
-            click: () => allowedOrigin && void shell.openExternal(allowedOrigin),
+            click: () =>
+              allowedOrigin &&
+              void shell.openExternal(localBrowserUrl(allowedOrigin, readConnectedLocalSecret())),
           },
           { type: "separator" },
           isMac ? { role: "close" } : { role: "quit" },

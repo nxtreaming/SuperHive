@@ -101,7 +101,12 @@ async function start({
     };
   }
   const user = await join("owner");
-  const session = (await app.inject({ url: "/api/local/session" })).json();
+  const session = (
+    await app.inject({
+      url: "/api/local/session",
+      headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+    })
+  ).json();
   expect(session.enabled).toBe(Boolean(readOnlyAgent));
   const headers = {
     accept: PLUGIN_ACCEPT,

@@ -521,9 +521,10 @@ describe("AccessGate", () => {
         headers: { "Content-Type": "application/json" },
       });
 
-    it("URL 带 #local=<密钥> 时 POST /api/local/exchange 兑换 cookie、清掉地址栏 fragment 并清掉旧设备令牌", async () => {
+    it("URL 带 #local=<密钥> 时 POST /api/local/exchange 兑换 cookie、清掉地址栏 fragment 并清掉旧房主与访客令牌", async () => {
       localStorage.clear();
       localStorage.setItem("superhive.owner-token", "hod_stale");
+      localStorage.setItem("superhive.guest-token", "guest_stale");
       window.history.replaceState(null, "", "/#local=secret-hex-value");
       let exchanged = false;
       const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
@@ -555,7 +556,10 @@ describe("AccessGate", () => {
       });
       vi.stubGlobal("fetch", fetchMock);
       render(<AccessGate />);
-      await vi.waitFor(() => expect(localStorage.getItem("superhive.owner-token")).toBeNull());
+      await vi.waitFor(() => {
+        expect(localStorage.getItem("superhive.owner-token")).toBeNull();
+        expect(localStorage.getItem("superhive.guest-token")).toBeNull();
+      });
       expect(exchanged).toBe(true);
       expect(window.location.hash).not.toContain("local=");
     });
@@ -577,7 +581,9 @@ describe("AccessGate", () => {
       expect(ownerBtn).toBeTruthy();
       fireEvent.click(ownerBtn);
       expect(await screen.findByLabelText("房主密码")).toBeTruthy();
-      expect(await screen.findByText(/hive open/)).toBeTruthy();
+      const hint = await screen.findByText(/文件 → 在浏览器中打开/);
+      expect(hint.textContent).toContain("hive open");
+      expect(hint.textContent).not.toContain("`");
     });
   });
 });

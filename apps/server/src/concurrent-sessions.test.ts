@@ -65,7 +65,13 @@ async function setup(options: { withLocalAgent?: boolean; workspace?: string } =
   await app.listen({ host: "127.0.0.1", port: 0 });
   closers.push(() => app.close());
   const port = (app.server.address() as AddressInfo).port;
-  const ownerSession = (await app.inject({ method: "GET", url: "/api/local/session" })).json() as {
+  const ownerSession = (
+    await app.inject({
+      method: "GET",
+      url: "/api/local/session",
+      headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+    })
+  ).json() as {
     ownerToken: string;
   };
   const ownerHeaders = { "x-hive-owner": ownerSession.ownerToken };

@@ -408,7 +408,13 @@ describe("附件", () => {
   it("只有房主可调整本房间额度，按文件实际大小计算，扩容后原图能重传", async () => {
     const { app, upload, download, guest } = await start({ roomAttachmentQuotaBytes: PNG.length });
     const other = await guest("visitor", "other");
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const headers = { "x-hive-owner": session.owner.ownerToken };
     const url = "/api/local/rooms/general/attachment-quota";
     const mb = 1024 * 1024;
@@ -458,7 +464,13 @@ describe("附件", () => {
     const owner = await join("rd", "human");
     const other = await guest("visitor", "other");
     const shared = await upload("shared.png", PNG, other.headers, "other");
-    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const session = (
+      await app.inject({
+        method: "GET",
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json();
     const headers = { "x-hive-owner": session.owner.ownerToken };
     const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
     const sql = db.connection();

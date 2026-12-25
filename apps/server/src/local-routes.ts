@@ -233,8 +233,8 @@ export type LocalRoomActions = {
   isLocal?: (request: FastifyRequest) => LocalCheck;
   /** 仅网络层本机校验（回环/本机网卡、无代理头、本机 Host、非跨站 Origin） */
   isLocalNetwork?: (request: FastifyRequest) => LocalCheck;
-  /** 本机密钥（复用作 ownerToken）；省略时随机生成 */
-  ownerToken?: string;
+  /** 持久化本机密钥（<dataDir>/local-secret），只用于校验本机凭证与 /api/local/exchange，不通过 /api/local/session 下发给前端 JS */
+  localSecret?: string;
   /** 时钟（测试限流用） */
   now?: () => number;
   clearRoom: (
@@ -420,18 +420,25 @@ export function registerLocalAgentRoutes(
   supervisor: LocalAgentSupervisor | undefined,
   rooms: LocalRoomActions,
 ) {
-  const ownerToken = rooms.ownerToken ?? randomBytes(32).toString("hex");
-  // 房主令牌：故障现场里出现原值就抹掉
+  // 每次启动生成的临时房主令牌：通过 /api/local/session 下发给前端 JS，不暴露磁盘持久化密钥 localSecret
+  const ownerToken = randomBytes(32).toString("hex");
+  const localSecret = rooms.localSecret;
+  // 房主令牌与本机密钥：故障现场里出现原值就抹掉
   registerIncidentSecret(ownerToken);
+  if (localSecret) registerIncidentSecret(localSecret);
+  const exchangeSecret = localSecret ?? ownerToken;
   const clock = rooms.now ?? Date.now;
 
   const hostLabel = hostname().replace(/\.local$/, "");
   const isLocal =
-    rooms.isLocal ?? ((request: FastifyRequest) => checkLocalOwnerRequest(request, ownerToken));
+    rooms.isLocal ?? ((request: FastifyRequest) => checkLocalOwnerRequest(request, exchangeSecret));
   const isLocalNetwork =
     rooms.isLocalNetwork ??
     rooms.isLocal ??
     ((request: FastifyRequest) => checkLocalRequest(request));
+  const matchesLocalCredential = (candidate: string): boolean =>
+    constantTimeEqual(candidate, ownerToken) ||
+    Boolean(localSecret && constantTimeEqual(candidate, localSecret));
   const exchangeFailures = new Map<string, number[]>();
   const EXCHANGE_FAILURE_WINDOW_MS = 10 * 60_000;
   const EXCHANGE_FAILURE_LIMIT = 10;
@@ -534,7 +541,7 @@ export function registerLocalAgentRoutes(
     }
     const body = request.body as { secret?: unknown } | undefined;
     const given = typeof body?.secret === "string" ? body.secret.trim() : "";
-    if (!given || !constantTimeEqual(given, ownerToken)) {
+    if (!given || !constantTimeEqual(given, exchangeSecret)) {
       recent.push(now);
       exchangeFailures.set(source, recent);
       return reply.code(401).send({
@@ -546,7 +553,7 @@ export function registerLocalAgentRoutes(
     const maxAgeSeconds = 365 * 24 * 60 * 60;
     void reply.header(
       "Set-Cookie",
-      `${LOCAL_COOKIE_NAME}=${ownerToken}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Strict${secure}`,
+      `${LOCAL_COOKIE_NAME}=${exchangeSecret}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Strict${secure}`,
     );
     return { ok: true };
   });
@@ -599,7 +606,11 @@ export function registerLocalAgentRoutes(
           ? provided
           : ""
         : (cookieValue(request.headers.cookie, LOCAL_COOKIE_NAME) ?? "");
-    if (!credential || !constantTimeEqual(credential, ownerToken)) {
+    const validCredential =
+      provided !== undefined
+        ? matchesLocalCredential(credential)
+        : constantTimeEqual(credential, exchangeSecret);
+    if (!credential || !validCredential) {
       void reply.code(401).send({ ...errorText(serverText("error.device.ownerCredential")) });
       return undefined;
     }
@@ -607,26 +618,32 @@ export function registerLocalAgentRoutes(
   }
 
   /**
-   * /remote/…（别人的房间）只认房主凭据：本机来的本次房主令牌（x-hive-owner、hive_local cookie，
+   * /remote/…（别人的房间）只认房主凭据：本机来的本次房主令牌或本机密钥（x-hive-owner、hive_local cookie，
    * 或者放在 Authorization: Bearer 里，网页现有的 fetch 不用改），或者有效的房主设备令牌 hod_。
    * 不认 joinToken（本机 Agent 起的时候拿的就是它），也不认访客令牌。token 给了就只核对它（WebSocket 的 participant.join 里带的）
    */
   function isRemoteOwner(request: FastifyRequest, token?: string): boolean {
     let candidate = token;
+    let fromCookie = false;
     if (candidate === undefined) {
       const header = request.headers[OWNER_HEADER];
       const authorization = request.headers.authorization;
       const cookie = cookieValue(request.headers.cookie, LOCAL_COOKIE_NAME);
-      candidate =
-        typeof header === "string"
-          ? header
-          : authorization?.startsWith("Bearer ")
-            ? authorization.slice(7)
-            : cookie;
+      if (typeof header === "string") {
+        candidate = header;
+      } else if (authorization?.startsWith("Bearer ")) {
+        candidate = authorization.slice(7);
+      } else if (cookie) {
+        candidate = cookie;
+        fromCookie = true;
+      }
     }
     if (!candidate) return false;
     if (candidate.startsWith("hod_")) return Boolean(rooms.ownerDevices?.resolve(candidate));
-    return constantTimeEqual(candidate, ownerToken) && isLocalNetwork(request).local;
+    const matched = fromCookie
+      ? constantTimeEqual(candidate, exchangeSecret)
+      : matchesLocalCredential(candidate);
+    return matched && isLocalNetwork(request).local;
   }
 
   /**

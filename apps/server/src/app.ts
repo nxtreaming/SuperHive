@@ -2988,7 +2988,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           );
       return { ...session, busy };
     },
-    ownerToken: localSecret,
+    localSecret,
     isLocal,
     isLocalNetwork,
     now: clock,

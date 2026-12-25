@@ -7109,12 +7109,12 @@ describe("App mention autocomplete", () => {
     await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("join-secret"));
     await user.click(within(dialog).getByRole("button", { name: "关闭" }));
 
-    // 设置里只开出「设备」页签，Agent 运行时与插件保持隐藏
+    // 设置里开出「设备」「插件」页签，Agent 运行时保持隐藏
     await user.click(screen.getByRole("button", { name: "设置" }));
     const settingsDialog = screen.getByRole("dialog", { name: "偏好设置" });
     expect(await within(settingsDialog).findByRole("tab", { name: /^设备/ })).toBeTruthy();
     expect(within(settingsDialog).queryByRole("tab", { name: /Agent 运行时/ })).toBeNull();
-    expect(within(settingsDialog).queryByRole("tab", { name: /^插件/ })).toBeNull();
+    expect(within(settingsDialog).queryByRole("tab", { name: /^插件/ })).toBeTruthy();
   });
 
   it("launches an agent on this machine with one click when the page is local", async () => {

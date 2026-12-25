@@ -197,9 +197,10 @@ describe("房主密码登录（接口）", () => {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
+    const localAuth = { "x-hive-owner": localSecret };
     const setupPath = (app as unknown as { ownerSetupPath: () => string | undefined })
       .ownerSetupPath;
-    return { app, owner, lines, setupPath, spawn };
+    return { app, owner, localAuth, lines, setupPath, spawn };
   }
 
   const remote = { remoteAddress: "203.0.113.50", headers: { host: "203.0.113.7:8787" } };
@@ -209,7 +210,7 @@ describe("房主密码登录（接口）", () => {
   });
 
   it("没设密码时一切照旧：没有房主登录入口，密码登录不了", async () => {
-    const { app, owner } = await setup();
+    const { app, localAuth } = await setup();
     expect((await app.inject({ method: "GET", url: "/api/access", ...remote })).json()).toEqual({
       role: "none",
       reason: "no_invite",
@@ -225,7 +226,7 @@ describe("房主密码登录（接口）", () => {
     // 本机有凭证时照旧免密；无凭证需要登录
     expect((await app.inject({ method: "GET", url: "/api/access" })).json().role).toBe("none");
     expect(
-      (await app.inject({ method: "GET", url: "/api/access", headers: owner })).json().role,
+      (await app.inject({ method: "GET", url: "/api/access", headers: localAuth })).json().role,
     ).toBe("owner");
   });
 

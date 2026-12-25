@@ -3068,7 +3068,7 @@
   "设好并进入": "Save and enter",
   "房主密码": "Owner password",
   "房主登录": "Owner sign-in",
-  "在这台电脑上运行 `hive open` 可直接以房主身份打开；或用启动日志里的一次性链接设置房主密码": "Run `hive open` on this computer to open directly as owner, or use the one-time link from the server startup log to set an owner password",
+  "在桌面端「文件 → 在浏览器中打开」或命令行运行 hive open，可直接以房主身份打开；也可以用启动日志里的一次性链接设置房主密码": "Use File → Open in Browser in the desktop app, or run hive open in the terminal, to open as the local owner; or use the one-time link from the server startup log to set an owner password",
   "输入房主密码，以房主身份进入。不是房主请向房主要邀请链接。": "Enter the owner password to come in as the owner. Not the owner? Ask the owner for an invite link.",
   "改用房主接入令牌": "Use the owner access token instead",
   "输入房主接入令牌，以房主身份进入。": "Enter the owner access token to come in as the owner.",

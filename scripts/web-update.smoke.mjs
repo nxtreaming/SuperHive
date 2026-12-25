@@ -400,6 +400,12 @@ try {
   await chrome.cdp.send("Page.navigate", {
     url: `${base}/#local=${encodeURIComponent(localSecret)}`,
   });
+  // 等 #local=<密钥> 兑换完 HttpOnly cookie 并进入主界面，再做后续 reload 截图，避免打断首次兑换
+  await until(
+    () => chrome.cdp.evaluate("Boolean(document.querySelector('header.chat-header'))"),
+    30_000,
+    "initial local owner entry",
+  );
   await screenshot("01-update-light.png");
   await screenshot("02-update-dark.png", 1500, "dark");
   await screenshot("03-update-en-mobile.png", 390, "light", "en");

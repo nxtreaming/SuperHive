@@ -969,8 +969,13 @@ describe("local agent routes", () => {
       ).json();
       expect(session).toMatchObject({
         enabled: false,
-        owner: { mode: "local", ownerToken: localSecret, hostLabel: expect.any(String) },
+        owner: {
+          mode: "local",
+          ownerToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+          hostLabel: expect.any(String),
+        },
       });
+      expect(session.owner.ownerToken).not.toBe(localSecret);
     }
 
     const pairRes = await app.inject({

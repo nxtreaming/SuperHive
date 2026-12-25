@@ -40,7 +40,12 @@ async function setup() {
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
   cleanup.push(() => app.close());
   const owner = {
-    "x-hive-owner": (await app.inject({ url: "/api/local/session" })).json().ownerToken,
+    "x-hive-owner": (
+      await app.inject({
+        url: "/api/local/session",
+        headers: { "x-hive-owner": (app as unknown as { localSecret: string }).localSecret },
+      })
+    ).json().ownerToken,
   };
   const join = async (
     username: string,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { needsQuitConfirm, readStopImpact } from "./background.js";
-import { createLocalHiveGet, type FetchLike } from "./local-hive.js";
+import { createLocalHiveGet, localBrowserUrl, type FetchLike } from "./local-hive.js";
 import { busyAgentNames } from "./restart-gate.js";
 
 const origin = "http://127.0.0.1:8787";
@@ -121,5 +121,18 @@ describe("createLocalHiveGet", () => {
       remoteDevices: undefined,
       schedules: undefined,
     });
+  });
+});
+
+describe("localBrowserUrl", () => {
+  it("带本机密钥时拼上 #local=，无密钥时原样返回", () => {
+    expect(localBrowserUrl("http://127.0.0.1:8787", "abc123")).toBe(
+      "http://127.0.0.1:8787/#local=abc123",
+    );
+    expect(localBrowserUrl("http://127.0.0.1:5188/", "  sec+ret  ")).toBe(
+      "http://127.0.0.1:5188/#local=sec%2Bret",
+    );
+    expect(localBrowserUrl("http://127.0.0.1:8787", undefined)).toBe("http://127.0.0.1:8787");
+    expect(localBrowserUrl("http://127.0.0.1:8787", "   ")).toBe("http://127.0.0.1:8787");
   });
 });

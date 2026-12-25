@@ -58,7 +58,8 @@ describe("接入令牌换房主设备会话", () => {
       ownerToken?: string;
     };
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
-    return { app, owner };
+    const localAuth = { "x-hive-owner": localSecret };
+    return { app, owner, localAuth };
   }
 
   const tokenLogin = (
@@ -141,15 +142,15 @@ describe("接入令牌换房主设备会话", () => {
   });
 
   it("在 Server 所在电脑上不换：回 local、不建设备，本机能力照旧；无本机凭证手动打开时正常换设备令牌", async () => {
-    const { app, owner } = await setup();
-    const login = await tokenLogin(app, "join-token", { headers: owner });
+    const { app, owner, localAuth } = await setup();
+    const login = await tokenLogin(app, "join-token", { headers: localAuth });
     expect(login.statusCode).toBe(200);
     expect(login.json()).toEqual({ local: true });
     expect(
       (await app.inject({ method: "GET", url: "/api/local/owner-devices", headers: owner })).json(),
     ).toEqual({ devices: [] });
     expect(
-      (await app.inject({ method: "GET", url: "/api/local/session", headers: owner })).json(),
+      (await app.inject({ method: "GET", url: "/api/local/session", headers: localAuth })).json(),
     ).toMatchObject({
       enabled: true,
       mode: "local",

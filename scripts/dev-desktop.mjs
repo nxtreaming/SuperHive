@@ -1,5 +1,7 @@
 // 桌面和浏览器共用同一个开发环境。只收尾自己启动的进程，复用的 dev-web 留给原终端管理。
 import console from "node:console";
+import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
 import { devMarkerActive, devMarkerPath, readDevMarker } from "./dev-marker.mjs";
@@ -69,7 +71,17 @@ async function run() {
     await delay(250);
   }
   if (stopping) return;
-  console.log(`[dev] ${existing ? "复用" : "已启动"}本地开发服务，网页可手动打开 ${web}`);
+  const readyMarker = currentDev();
+  let browserUrl = web;
+  if (readyMarker?.dataDir) {
+    try {
+      const secret = fs.readFileSync(path.join(readyMarker.dataDir, "local-secret"), "utf8").trim();
+      if (secret) browserUrl = `${web}/#local=${encodeURIComponent(secret)}`;
+    } catch {
+      // 读不到时回退到裸地址
+    }
+  }
+  console.log(`[dev] ${existing ? "复用" : "已启动"}本地开发服务，网页可手动打开 ${browserUrl}`);
   desktop = startProcess("pnpm", ["--filter", "@superhive/desktop", "dev"], {
     env: {
       ...process.env,
