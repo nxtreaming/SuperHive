@@ -6,6 +6,7 @@ import {
   ROOMS_MAX_CHARS,
   ROOMS_OPEN_MIN_GAP_MS,
   ROOMS_PREFIX,
+  ROOMS_SESSIONS_MAX,
   RemoteOpenGate,
   applyRoomsReport,
   cleanRoomName,
@@ -208,6 +209,107 @@ describe("parseRoomsMessage：收得下的", () => {
       undefined,
     ]);
     expect("lastActivityAt" in parsed.report.rooms[1]!).toBe(false);
+  });
+
+  it("子会话摘要：清洗标题、规范 UUID、按白名单校验状态，非法条目丢弃但不影响房间本身", () => {
+    const subA = "11111111-2222-4333-8444-55555555555A";
+    const subB = "22222222-2222-4333-8444-55555555555b";
+    const parsed = fromRemote(
+      line({
+        kind: "rooms",
+        rooms: [
+          room("r1", {
+            current: true,
+            sessions: [
+              { id: "main", title: "忽略主对话标题", firstSeq: 0, latestSeq: 10 },
+              {
+                id: subA,
+                title: " 设计\u0000评审\u200b ",
+                firstSeq: 11,
+                latestSeq: 20,
+                unread: true,
+                current: true,
+                status: "running",
+              },
+              {
+                id: subA.toLowerCase(),
+                title: "重复条目应忽略",
+                firstSeq: 11,
+                latestSeq: 21,
+              },
+              {
+                id: subB,
+                title: "",
+                archived: true,
+                firstSeq: 5,
+                latestSeq: 6,
+                status: "evil-status",
+              },
+              { id: "../bad", title: "坏ID" },
+              { id: "33333333-2222-4333-8444-55555555555c", latestSeq: -1 },
+            ],
+          }),
+        ],
+      }),
+    );
+    expect(parsed).toEqual({
+      kind: "rooms",
+      report: {
+        rooms: [
+          {
+            id: "r1",
+            name: "房间 r1",
+            unread: false,
+            mention: false,
+            attention: 0,
+            running: 0,
+            current: true,
+            sessions: [
+              {
+                id: "main",
+                title: "",
+                archived: false,
+                firstSeq: 0,
+                latestSeq: 10,
+                unread: false,
+                current: false,
+              },
+              {
+                id: subA.toLowerCase(),
+                title: "设计 评审",
+                archived: false,
+                firstSeq: 11,
+                latestSeq: 20,
+                unread: true,
+                current: true,
+                status: "running",
+              },
+              {
+                id: subB,
+                title: "55555b",
+                archived: true,
+                firstSeq: 5,
+                latestSeq: 6,
+                unread: false,
+                current: false,
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    // 超出单房间会话上限的自动截断
+    const many = Array.from({ length: ROOMS_SESSIONS_MAX + 5 }, (_, i) => ({
+      id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+      title: `s${i}`,
+      firstSeq: i,
+      latestSeq: i,
+    }));
+    const capped = fromRemote(line({ kind: "rooms", rooms: [room("r2", { sessions: many })] }));
+    expect(capped?.kind === "rooms" && capped.report.rooms[0]?.sessions).toHaveLength(
+      ROOMS_SESSIONS_MAX,
+    );
   });
 });
 

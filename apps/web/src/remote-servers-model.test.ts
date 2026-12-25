@@ -382,6 +382,76 @@ describe("buildRemoteGroups", () => {
     expect(remoteJoinOrigin("file:///x")).toBeUndefined();
     expect(remoteJoinOrigin("不是地址")).toBeUndefined();
     expect(remoteRoomUrl("http://a:8787", "kx001")).toBe("http://a:8787/#kx001");
+    expect(remoteRoomUrl("http://a:8787", "kx001", { sessionId: "main" })).toBe(
+      "http://a:8787/#kx001",
+    );
+    expect(
+      remoteRoomUrl("http://a:8787", "kx001", {
+        sessionId: "11111111-2222-4333-8444-555555555555",
+      }),
+    ).toBe("http://a:8787/#kx001?session=11111111-2222-4333-8444-555555555555");
+    expect(remoteRoomUrl("http://a:8787", "kx001", { sessionAction: "all" })).toBe(
+      "http://a:8787/#kx001?sessions=all",
+    );
+    expect(remoteRoomUrl("http://a:8787", "kx001", { sessionAction: "create" })).toBe(
+      "http://a:8787/#kx001?sessions=new",
+    );
+  });
+
+  it("桌面端离线缓存没有 sessions 时，回退补用本机 Hive 轮询到的 sessions；桌面端在线实时汇报时以桌面端为准", () => {
+    const subId = "11111111-2222-4333-8444-555555555555";
+    const hive: GuestServer[] = [
+      {
+        origin: "http://a:8787",
+        key: "0123456789ab",
+        host: "a:8787",
+        rooms: [
+          {
+            id: "kx001",
+            name: "设计评审",
+            unread: true,
+            sessions: [
+              { id: "main", title: "", archived: false, firstSeq: 0, latestSeq: 2, unread: false },
+              {
+                id: subId,
+                title: "子话题",
+                archived: false,
+                firstSeq: 3,
+                latestSeq: 5,
+                unread: true,
+              },
+            ],
+          },
+        ],
+        status: "ok",
+        addedAt: "2026-12-01T00:00:00Z",
+        refreshedAt: new Date(now - 5_000).toISOString(),
+        pushMentions: true,
+      },
+    ];
+    // 桌面端未打开（stale = closed）：自动补用 Hive 轮询到的 sessions
+    const staleMerged = buildRemoteGroups(
+      [server("http://a:8787", { open: false, rooms: [room("kx001")] })],
+      [],
+      hive,
+      now,
+    );
+    expect(staleMerged[0]?.guest[0]?.room.sessions?.map((s) => s.id)).toEqual(["main", subId]);
+
+    // 桌面端在线且已汇报（无 stale）且没有 sessions：尊重桌面端最新汇报，不用旧 Hive 数据覆盖
+    const freshMerged = buildRemoteGroups(
+      [
+        server("http://a:8787", {
+          open: true,
+          reportedAt: new Date(now - 2_000).toISOString(),
+          rooms: [room("kx001")],
+        }),
+      ],
+      [],
+      hive,
+      now,
+    );
+    expect(freshMerged[0]?.guest[0]?.room.sessions).toBeUndefined();
   });
 
   it("旧数据的时间说明：写短，一行放得下", () => {

@@ -156,14 +156,31 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.top === 
         url: string,
         /** 打开以后让对方页面跳到的那一条（点了别人房间里 @ 你的提示）；老版本桌面端没有这个参数 */
         jump?: { roomId: string; messageId: string; messageSeq?: number },
-      ): Promise<boolean> =>
-        jump
-          ? ipcRenderer.invoke(IPC.remoteOpen, String(url), {
+        /** 打开以后让对方页面切到指定会话或打开全部/新建会话弹窗 */
+        session?: { roomId: string; sessionId?: string; action?: "all" | "create" },
+      ): Promise<boolean> => {
+        const jumpPayload = jump
+          ? {
               roomId: String(jump.roomId),
               messageId: String(jump.messageId),
               ...(typeof jump.messageSeq === "number" ? { messageSeq: jump.messageSeq } : {}),
-            })
-          : ipcRenderer.invoke(IPC.remoteOpen, String(url)),
+            }
+          : undefined;
+        const sessionPayload = session
+          ? {
+              roomId: String(session.roomId),
+              ...(session.sessionId === undefined ? {} : { sessionId: String(session.sessionId) }),
+              ...(session.action === "all" || session.action === "create"
+                ? { action: session.action }
+                : {}),
+            }
+          : undefined;
+        if (sessionPayload)
+          return ipcRenderer.invoke(IPC.remoteOpen, String(url), jumpPayload, sessionPayload);
+        return jumpPayload
+          ? ipcRenderer.invoke(IPC.remoteOpen, String(url), jumpPayload)
+          : ipcRenderer.invoke(IPC.remoteOpen, String(url));
+      },
       /**
        * 主窗口右边显示别人的这个房间（左侧栏不变），null 切回本机房间。
        * 回答 "embedded"（放在主窗口里了）、"window"（那个服务器开着单独的窗口，切过去了）、"local"，不认识的服务器 false
@@ -175,6 +192,9 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.top === 
           /** 打开以后让那一页跳到的那一条（点了别人房间里 @ 你的提示） */
           messageId?: string;
           messageSeq?: number;
+          /** 打开以后切到指定子会话，或弹出全部/新建会话弹窗 */
+          sessionId?: string;
+          sessionAction?: "all" | "create";
         } | null,
       ): Promise<"embedded" | "window" | "local" | false> =>
         ipcRenderer.invoke(
@@ -186,6 +206,10 @@ if (allowedOrigin && window.location.origin === allowedOrigin && window.top === 
                 ...(target.roomId === undefined ? {} : { roomId: String(target.roomId) }),
                 ...(target.messageId === undefined ? {} : { messageId: String(target.messageId) }),
                 ...(typeof target.messageSeq === "number" ? { messageSeq: target.messageSeq } : {}),
+                ...(target.sessionId === undefined ? {} : { sessionId: String(target.sessionId) }),
+                ...(target.sessionAction === "all" || target.sessionAction === "create"
+                  ? { sessionAction: target.sessionAction }
+                  : {}),
               },
         ),
       /** 右边留给别人房间的那块的位置（本机页面的 CSS 像素）和让位要用的几项；没有了传 null */

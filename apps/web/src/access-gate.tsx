@@ -75,9 +75,19 @@ const reasonText: Record<Extract<GateState, { kind: "none" }>["reason"], string>
   }),
 );
 
-/** 把邀请参数从地址栏去掉，只留房间，避免刷新或分享时再次用到已用过的链接 */
+/** 把邀请 / 交接码参数从地址栏去掉，只留房间（保留一次性会话定位参数），避免刷新或分享时再次用到已用过的链接 */
 function stripInviteFromHash(roomId: string) {
-  window.history.replaceState(window.history.state, "", `#${roomId}`);
+  const [, query = ""] = window.location.hash.replace(/^#/, "").split("?", 2);
+  const next = new URLSearchParams();
+  if (query) {
+    const params = new URLSearchParams(query);
+    const session = params.get("session");
+    const sessions = params.get("sessions");
+    if (session) next.set("session", session);
+    if (sessions) next.set("sessions", sessions);
+  }
+  const rest = next.toString();
+  window.history.replaceState(window.history.state, "", `#${roomId}${rest ? `?${rest}` : ""}`);
 }
 
 /** 登录参数用过就从地址栏去掉：刷新、截图、分享时不再带着它 */

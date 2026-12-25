@@ -2811,6 +2811,60 @@ describe("App mention autocomplete", () => {
     expect(screen.getByRole("menu").textContent).toMatch(/管理房间/);
   });
 
+  it("桌面端宿主侧栏指令（superhive:session）与 hash 参数可直接切子会话或打开全部/新建会话", async () => {
+    const { row, list, a, b } = await renderRoomSessions(true);
+    // 宿主通过 window.__superhiveSession + superhive:session 直接切到子会话 a
+    act(() => {
+      (window as { __superhiveSession?: unknown }).__superhiveSession = {
+        roomId: "general",
+        sessionId: a,
+      };
+      window.dispatchEvent(new CustomEvent("superhive:session"));
+    });
+    expect(row("设计稿").getAttribute("aria-current")).toBe("true");
+    expect(list().textContent).toContain("设计正文");
+
+    // 宿主切回主对话
+    act(() => {
+      (window as { __superhiveSession?: unknown }).__superhiveSession = {
+        roomId: "general",
+        sessionId: "main",
+      };
+      window.dispatchEvent(new CustomEvent("superhive:session"));
+    });
+    expect(row("主对话").getAttribute("aria-current")).toBe("true");
+
+    // 宿主打开「查看全部会话」弹窗
+    act(() => {
+      (window as { __superhiveSession?: unknown }).__superhiveSession = {
+        roomId: "general",
+        action: "all",
+      };
+      window.dispatchEvent(new CustomEvent("superhive:session"));
+    });
+    const dialog = screen.getByRole("dialog", { name: "general 的会话" });
+    expect(dialog).toBeTruthy();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    // hashchange 带 ?session=b 直接切到子会话 b 并把 hash 清理回 #general
+    act(() => {
+      window.location.hash = `#general?session=${b}`;
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    expect(row("发布包").getAttribute("aria-current")).toBe("true");
+    expect(window.location.hash).toBe("#general");
+
+    // 宿主请求切到已不存在的子会话时自动退回主对话
+    act(() => {
+      (window as { __superhiveSession?: unknown }).__superhiveSession = {
+        roomId: "general",
+        sessionId: "99999999-9999-4999-8999-999999999999",
+      };
+      window.dispatchEvent(new CustomEvent("superhive:session"));
+    });
+    expect(row("主对话").getAttribute("aria-current")).toBe("true");
+  });
+
   it("删除子话题默认取消，确认只发送目标 ID，切换后的草稿不受迟到回复影响", async () => {
     const { row, socket, a, b, sessions, draft, composer, list } = await renderRoomSessions(true);
     fireEvent.click(row("设计稿"));

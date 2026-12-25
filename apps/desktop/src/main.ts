@@ -89,11 +89,14 @@ import {
   embedUrl,
   parseEmbedFrame,
   parseRemoteJump,
+  parseRemoteSessionTarget,
   remoteJumpScript,
+  remoteSessionScript,
   sameRemotePage,
   type EmbedFrame,
   type Rect,
   type RemoteJump,
+  type RemoteSessionTarget,
 } from "./remote-embed.js";
 import { keychainSwitches } from "./keychain.js";
 import { createPickFilesHandler, createWorkspaceLookup, readPickedFiles } from "./file-picker.js";
@@ -1440,6 +1443,17 @@ function runApp(): void {
   function jumpRemotePage(origin: string, jump: RemoteJump): void {
     const script = remoteJumpScript(jump);
     if (!script) return;
+    runRemotePageScript(origin, script);
+  }
+
+  /** 让开着的对方页面切到指定会话或打开全部/新建会话弹窗；同页切换不重载 */
+  function selectRemoteSession(origin: string, target: RemoteSessionTarget): void {
+    const script = remoteSessionScript(target);
+    if (!script) return;
+    runRemotePageScript(origin, script);
+  }
+
+  function runRemotePageScript(origin: string, script: string): void {
     const window = remoteWindows.get(origin);
     const contents =
       window && !window.isDestroyed() ? window.webContents : embeds.get(origin)?.view.webContents;
@@ -2197,17 +2211,23 @@ function runApp(): void {
     if (!trusted(event)) throw new Error("Forbidden");
     return remoteViews();
   });
-  ipcMain.handle(IPC.remoteOpen, (event, input: unknown, jumpInput?: unknown) => {
-    if (!trusted(event)) throw new Error("Forbidden");
-    const target = typeof input === "string" ? normalizeRemoteUrl(input) : undefined;
-    if (!target) return false;
-    openRemote(target);
-    // 点了别人房间里 @ 你的提示（本机页面弹的，本机 Hive 记着的房间先要了交接码）：打开以后让那一页跳到那一条
-    const jump = parseRemoteJump(jumpInput);
-    if (jump && !(allowedOrigin && target.origin === allowedOrigin))
-      jumpRemotePage(target.origin, jump);
-    return true;
-  });
+  ipcMain.handle(
+    IPC.remoteOpen,
+    (event, input: unknown, jumpInput?: unknown, sessionInput?: unknown) => {
+      if (!trusted(event)) throw new Error("Forbidden");
+      const target = typeof input === "string" ? normalizeRemoteUrl(input) : undefined;
+      if (!target) return false;
+      openRemote(target);
+      if (!(allowedOrigin && target.origin === allowedOrigin)) {
+        // 点了别人房间里 @ 你的提示（本机页面弹的，本机 Hive 记着的房间先要了交接码）：打开以后让那一页跳到那一条
+        const jump = parseRemoteJump(jumpInput);
+        if (jump) jumpRemotePage(target.origin, jump);
+        const session = parseRemoteSessionTarget(sessionInput);
+        if (session) selectRemoteSession(target.origin, session);
+      }
+      return true;
+    },
+  );
   // 侧栏点了别人的房间（{origin, roomId}）或本机的房间（null）：主窗口右边换成它。
   // 那个服务器开着单独的窗口时照旧切到那个窗口，回答 "window"；放在主窗口里回答 "embedded"
   ipcMain.handle(IPC.remoteShow, (event, input: unknown) => {
@@ -2218,11 +2238,13 @@ function runApp(): void {
       return "local";
     }
     if (!input || typeof input !== "object") return false;
-    const { origin, roomId, messageId, messageSeq } = input as {
+    const { origin, roomId, messageId, messageSeq, sessionId, sessionAction } = input as {
       origin?: unknown;
       roomId?: unknown;
       messageId?: unknown;
       messageSeq?: unknown;
+      sessionId?: unknown;
+      sessionAction?: unknown;
     };
     const server = remoteServers.find((item) => item.origin === origin);
     if (!server) return false;
@@ -2240,6 +2262,8 @@ function runApp(): void {
     // 点了别人房间里 @ 你的提示（本机页面弹的）：打开以后让那一页跳到那一条（老版本页面不认，停在房间里）
     const jump = parseRemoteJump({ roomId, messageId, messageSeq });
     if (jump) jumpRemotePage(server.origin, jump);
+    const session = parseRemoteSessionTarget({ roomId, sessionId, sessionAction });
+    if (session) selectRemoteSession(server.origin, session);
     return existing && !existing.isDestroyed() ? "window" : "embedded";
   });
   // 本机页面右边留给别人房间的那块挪了、被弹窗盖住了：照着摆（null：这块没了）

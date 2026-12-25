@@ -20,6 +20,7 @@ import {
   useId,
   useMemo,
   useRef,
+  useState,
   type FocusEvent,
   type HTMLAttributes,
   type MouseEvent as ReactMouseEvent,
@@ -46,6 +47,7 @@ import { openJoinDialog } from "./join-remote";
 import {
   RemoteRoomRow,
   RemoteServerList,
+  useRemoteSessionPins,
   type RemoteServerListProps,
   type RemoteServersState,
 } from "./remote-servers-list";
@@ -232,6 +234,8 @@ export function RoomSidebar({
 }) {
   const userMenuRef = useRef<HTMLDivElement>(null);
   const roomGroups = useCollapsedRoomGroups();
+  const [expandedRemoteSessions, setExpandedRemoteSessions] = useState<Record<string, boolean>>({});
+  const remoteSessionPins = useRemoteSessionPins();
   /** 鼠标停着、焦点在里面时冻结不置顶的房间顺序：其余房间的列表和整组置顶的组都挂这一套 */
   const freezeProps: FreezeProps = {
     onPointerEnter: freezeRoomList,
@@ -247,24 +251,40 @@ export function RoomSidebar({
   };
   /** 和别的房间撞名的别人的房间：↗ 图标后写短服务器名 */
   const remoteClashes = useMemo(() => remoteNameClashes(sidebarRooms), [sidebarRooms]);
-  const renderEntry = (entry: SidebarListEntry<RoomSummary>, index: number, pinned: boolean) =>
-    entry.kind === "remote" ? (
-      <RemoteRoomRow
-        key={entry.id}
-        entry={entry}
-        active={remote?.shown?.origin === entry.origin && remote.shown.roomId === entry.room.id}
-        // 浏览器里点了是开新标签页，不写「在单独的窗口里打开」
-        inWindow={Boolean(remote?.remote) && (!remote?.remote?.show || entry.window)}
-        onOpen={(target) => {
-          remote?.openRoom(target);
-          // 窄窗口里左侧栏是抽屉：放到右边以后收起来，露出那个房间
-          closeMobilePanel(false);
-        }}
-        showServer={remoteClashes.has(entry.id)}
-        canManage={remoteAgentsManageable}
-        onMenu={openRemoteRoomMenu}
-      />
-    ) : entry.kind === "room" ? (
+  const renderEntry = (entry: SidebarListEntry<RoomSummary>, index: number, pinned: boolean) => {
+    if (entry.kind === "remote") {
+      const isShowing =
+        remote?.shown?.origin === entry.origin && remote.shown.roomId === entry.room.id;
+      const expanded =
+        !!entry.room.sessions?.length && (expandedRemoteSessions[entry.id] ?? isShowing);
+      return (
+        <RemoteRoomRow
+          key={entry.id}
+          entry={entry}
+          active={isShowing}
+          activeSessionId={isShowing ? remote?.shown?.sessionId : undefined}
+          expanded={expanded}
+          onToggleExpand={() =>
+            setExpandedRemoteSessions((current) => ({ ...current, [entry.id]: !expanded }))
+          }
+          pinnedSessions={remoteSessionPins.pinsFor(entry.origin)}
+          onTogglePinSession={(sessionId) => remoteSessionPins.toggle(entry.origin, sessionId)}
+          // 浏览器里点了是开新标签页，不写「在单独的窗口里打开」
+          inWindow={Boolean(remote?.remote) && (!remote?.remote?.show || entry.window)}
+          onOpen={(target, options) => {
+            if (options?.sessionId && options.sessionId !== "main")
+              setExpandedRemoteSessions((current) => ({ ...current, [target.id]: true }));
+            remote?.openRoom(target, options);
+            // 窄窗口里左侧栏是抽屉：放到右边以后收起来，露出那个房间
+            closeMobilePanel(false);
+          }}
+          showServer={remoteClashes.has(entry.id)}
+          canManage={remoteAgentsManageable}
+          onMenu={openRemoteRoomMenu}
+        />
+      );
+    }
+    return entry.kind === "room" ? (
       renderRoomItem(entry.room, index, pinned)
     ) : (
       <RoomGroupSection
@@ -282,6 +302,7 @@ export function RoomSidebar({
         {...(pinned ? { pinned: { index, reorder: roomReorder, freezeProps } } : {})}
       />
     );
+  };
   /** 「房间列表」右边的数：没归档的本机房间，加上并进来的别人的房间 */
   const listedCount =
     activeRoomCount + sidebarRooms.others.filter((entry) => entry.kind === "remote").length;

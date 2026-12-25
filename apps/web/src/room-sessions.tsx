@@ -26,7 +26,23 @@ import { serverError } from "./server-text";
 import "./styles/room-sessions.css";
 
 type Open = (trigger: HTMLElement) => void;
-type Status = { label: string; priority: number; busy?: boolean };
+export type SessionStatusKind =
+  | "question"
+  | "approval"
+  | "decide"
+  | "running"
+  | "cancelling"
+  | "queued"
+  | "busy"
+  | "failed"
+  | "unknown";
+export type SessionStatus = {
+  kind: SessionStatusKind;
+  label: string;
+  priority: number;
+  busy?: boolean;
+};
+type Status = SessionStatus;
 type Change =
   | { title: string; sourceMessageId?: string | undefined }
   | { id: string; archived: boolean }
@@ -63,6 +79,29 @@ export type SessionDirectory = {
   write: (change: Change) => Promise<string>;
 };
 
+export function sessionStatusView(kind: SessionStatusKind): Status {
+  switch (kind) {
+    case "question":
+      return { kind, label: t("待回答"), priority: 4, busy: true };
+    case "approval":
+      return { kind, label: t("待放行"), priority: 4, busy: true };
+    case "decide":
+      return { kind, label: t("待决定"), priority: 4, busy: true };
+    case "running":
+      return { kind, label: t("执行中"), priority: 3, busy: true };
+    case "cancelling":
+      return { kind, label: t("正在停止"), priority: 3, busy: true };
+    case "queued":
+      return { kind, label: t("排队中"), priority: 2, busy: true };
+    case "busy":
+      return { kind, label: t("待处理"), priority: 2, busy: true };
+    case "failed":
+      return { kind, label: attentionLabels.failed, priority: 1 };
+    case "unknown":
+      return { kind, label: attentionLabels.unknown, priority: 1 };
+  }
+}
+
 export function sessionStatuses(
   tasks: Iterable<Invocation>,
   viewer: { username: string; isOwner: boolean },
@@ -72,21 +111,11 @@ export function sessionStatuses(
     const key = sessionReadKey(task.roomId, task.sessionId);
     const kind = attentionKind(task);
     let status: Status | undefined;
-    if (kind && concernsMe(task, viewer, kind))
-      status = {
-        label:
-          kind === "question"
-            ? t("待回答")
-            : kind === "approval"
-              ? t("待放行")
-              : kind === "decide"
-                ? t("待决定")
-                : attentionLabels[kind],
-        priority: kind === "question" || kind === "approval" || kind === "decide" ? 4 : 1,
-      };
-    else if (task.status === "running") status = { label: t("执行中"), priority: 3 };
-    else if (task.status === "queued") status = { label: t("排队中"), priority: 2 };
-    else if (task.status === "cancelling") status = { label: t("正在停止"), priority: 3 };
+    if (kind && concernsMe(task, viewer, kind) && kind !== "unseen")
+      status = sessionStatusView(kind);
+    else if (task.status === "running") status = sessionStatusView("running");
+    else if (task.status === "queued") status = sessionStatusView("queued");
+    else if (task.status === "cancelling") status = sessionStatusView("cancelling");
     const busy =
       task.status === "queued" ||
       task.status === "running" ||
@@ -94,7 +123,7 @@ export function sessionStatuses(
       task.status === "waiting_human" ||
       needsDecision(task) ||
       (!task.resolution && (task.status === "blocked" || task.status === "timed_out"));
-    if (!status && busy) status = { label: t("待处理"), priority: 2 };
+    if (!status && busy) status = sessionStatusView("busy");
     const previous = result.get(key);
     if (status && status.priority > (previous?.priority ?? 0))
       result.set(key, { ...status, busy: busy || !!previous?.busy });

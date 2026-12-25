@@ -187,6 +187,30 @@ export type DesktopUpdatesApi = {
   seenWhatsNew?(version: string): Promise<boolean>;
 };
 
+/** 远程房间子会话的状态枚举（见 apps/desktop/src/remote-rooms.ts 的 REMOTE_SESSION_STATUSES） */
+export type DesktopRemoteSessionStatus =
+  | "question"
+  | "approval"
+  | "decide"
+  | "running"
+  | "cancelling"
+  | "queued"
+  | "busy"
+  | "failed"
+  | "unknown";
+
+/** 别人房间里的一个子会话摘要 */
+export type DesktopRemoteSession = {
+  id: string;
+  title: string;
+  archived: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unread: boolean;
+  current: boolean;
+  status?: DesktopRemoteSessionStatus;
+};
+
 /** 别人的服务器上的一个房间：对方窗口里的页面汇报的（见 apps/desktop/src/remote-rooms.ts 的 RemoteRoomView） */
 export type DesktopRemoteRoom = {
   id: string;
@@ -206,6 +230,8 @@ export type DesktopRemoteRoom = {
    * 对方是旧版本网页时没有，排在本机房间后面
    */
   lastActivityAt?: string;
+  /** 房间开启了子会话时才有（主对话 + 子会话摘要）；老版本或无子会话时没有 */
+  sessions?: DesktopRemoteSession[];
 };
 
 /** 客户端里打开过的别人的服务器；rooms / reportedAt / name 是老版本桌面端没有的 */
@@ -336,17 +362,35 @@ export type DesktopRemoteFrame = {
  */
 export type DesktopRemoteJump = { roomId: string; messageId: string; messageSeq?: number };
 
+/** 打开别人的房间后切到指定子会话或弹出全部/新建会话弹窗 */
+export type DesktopRemoteSessionTarget = {
+  roomId: string;
+  sessionId?: string;
+  action?: "all" | "create";
+};
+
 export type DesktopRemoteApi = {
   list(): Promise<DesktopRemoteServer[]>;
-  open(url: string, jump?: DesktopRemoteJump): Promise<boolean>;
+  open(
+    url: string,
+    jump?: DesktopRemoteJump,
+    session?: DesktopRemoteSessionTarget,
+  ): Promise<boolean>;
   remove(origin: string): Promise<boolean>;
   /** 打开、关掉这台服务器的系统通知（客户端替它的页面弹的；老版本桌面端没有） */
   setNotify?(origin: string, on: boolean): Promise<boolean>;
   onChange(listener: (servers: DesktopRemoteServer[]) => void): () => void;
   onJoinRequest(listener: (request: DesktopJoinRequest) => void): () => void;
-  /** 带 messageId 时打开以后让那一页跳到那一条（老版本桌面端不认，只打开房间） */
+  /** 带 messageId 时打开以后让那一页跳到那一条，带 sessionId / sessionAction 时切换会话或弹出全部会话 */
   show?(
-    target: { origin: string; roomId?: string; messageId?: string; messageSeq?: number } | null,
+    target: {
+      origin: string;
+      roomId?: string;
+      messageId?: string;
+      messageSeq?: number;
+      sessionId?: string;
+      sessionAction?: "all" | "create";
+    } | null,
   ): Promise<"embedded" | "window" | "local" | false>;
   frame?(frame: DesktopRemoteFrame | null): void;
   /**
@@ -794,6 +838,53 @@ export function sanitizeRemoteServers(value: unknown): DesktopRemoteServer[] {
   });
 }
 
+const REMOTE_SESSION_ID =
+  /^(?:main|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const REMOTE_SESSION_STATUSES = new Set<string>([
+  "question",
+  "approval",
+  "decide",
+  "running",
+  "cancelling",
+  "queued",
+  "busy",
+  "failed",
+  "unknown",
+]);
+
+function sanitizeRemoteSessions(value: unknown): DesktopRemoteSession[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const sessions: DesktopRemoteSession[] = [];
+  const seen = new Set<string>();
+  const nonNegative = (input: unknown) =>
+    typeof input === "number" && Number.isSafeInteger(input) && input >= 0 ? input : 0;
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const session = item as Record<string, unknown>;
+    if (typeof session.id !== "string" || !REMOTE_SESSION_ID.test(session.id)) continue;
+    const id = session.id === "main" ? "main" : session.id.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const title = id === "main" ? "" : typeof session.title === "string" ? session.title : "";
+    const status =
+      typeof session.status === "string" && REMOTE_SESSION_STATUSES.has(session.status)
+        ? (session.status as DesktopRemoteSessionStatus)
+        : undefined;
+    sessions.push({
+      id,
+      title: id === "main" ? "" : title || id.slice(-6),
+      archived: session.archived === true,
+      firstSeq: nonNegative(session.firstSeq),
+      latestSeq: nonNegative(session.latestSeq),
+      unread: session.unread === true,
+      current: session.current === true,
+      ...(status ? { status } : {}),
+    });
+    if (sessions.length >= 30) break;
+  }
+  return sessions.length ? sessions : undefined;
+}
+
 function sanitizeRemoteRooms(value: readonly unknown[]): DesktopRemoteRoom[] {
   const rooms: DesktopRemoteRoom[] = [];
   const seen = new Set<string>();
@@ -818,6 +909,7 @@ function sanitizeRemoteRooms(value: readonly unknown[]): DesktopRemoteRoom[] {
     // 最近活跃的时间写得不像时间的当没报：只影响排序，房间照常列出
     const lastActivityAt =
       typeof room.lastActivityAt === "string" ? Date.parse(room.lastActivityAt) : Number.NaN;
+    const sessions = sanitizeRemoteSessions(room.sessions);
     rooms.push({
       id: room.id,
       name: room.name,
@@ -829,6 +921,7 @@ function sanitizeRemoteRooms(value: readonly unknown[]): DesktopRemoteRoom[] {
       ...(Number.isFinite(lastActivityAt)
         ? { lastActivityAt: new Date(lastActivityAt).toISOString() }
         : {}),
+      ...(sessions ? { sessions } : {}),
     });
     if (rooms.length >= 60) break;
   }

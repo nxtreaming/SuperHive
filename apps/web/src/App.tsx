@@ -151,13 +151,13 @@ import {
   storedMessageNotificationMode,
 } from "./app-storage";
 import {
-  roomIdFromHash,
+  roomRouteFromHash,
   initialRoomId,
   remoteRouteFromHash,
   remoteRouteHash,
   type RemoteRoute,
 } from "./rooms";
-import { useDesktopJump } from "./desktop-jump";
+import { useDesktopJump, useDesktopSession } from "./desktop-jump";
 import { RemoteRoomHost } from "./remote-room-host";
 import { BrowserNotificationPermission, browserNotificationPermission } from "./browser-notify";
 import { systemNoticeSource } from "./system-notify";
@@ -406,14 +406,39 @@ export function App({
   const [error, setError] = useState<string>();
   const room = useRoomData({ base, authToken, currentRoomId, sourceId: LOCAL_SOURCE_ID });
   const readState = useReadState({ base, authToken, meta });
-  const [sessionId, setSessionId] = useState<string>();
+  const initialHashRouteRef = useRef(roomRouteFromHash());
+  const externalSessionRef = useRef<{ roomId: string; sessionId: string } | undefined>(
+    initialHashRouteRef.current?.sessionId && initialHashRouteRef.current.sessionId !== "main"
+      ? {
+          roomId: initialHashRouteRef.current.roomId,
+          sessionId: initialHashRouteRef.current.sessionId,
+        }
+      : undefined,
+  );
+  const [sessionId, setSessionId] = useState<string | undefined>(() => {
+    const initial = initialHashRouteRef.current;
+    return initial &&
+      initial.roomId === currentRoomId &&
+      initial.sessionId &&
+      initial.sessionId !== "main"
+      ? initial.sessionId
+      : undefined;
+  });
   const [sessionPanel, setSessionPanel] = useState<SessionPanel>();
   const sessionTitleButton = (roomId: string) =>
     roomId === currentRoomId
       ? document.querySelector<HTMLButtonElement>("#main-content .session-trigger")
       : null;
   const rememberSessionTitle = useReturnFocusOnClose(!!sessionPanel, sessionTitleButton);
-  const [expandedSessions, setExpandedSessions] = useState<Record<string, boolean>>({});
+  const [expandedSessions, setExpandedSessions] = useState<Record<string, boolean>>(() => {
+    const initial = initialHashRouteRef.current;
+    return initial &&
+      initial.roomId === currentRoomId &&
+      initial.sessionId &&
+      initial.sessionId !== "main"
+      ? { [currentRoomId]: true }
+      : {};
+  });
   const [sessionPins, setSessionPins] = useState<Set<string>>(() => {
     try {
       return new Set(
@@ -1844,9 +1869,42 @@ export function App({
         );
       return;
     }
-    if (roomIdFromHash() === currentRoomId) return;
+    if (window.location.hash === `#${currentRoomId}`) return;
     window.history.replaceState(window.history.state, "", `#${currentRoomId}`);
   }, [currentRoomId, metaLoaded, nativeRemote, nativeWanted]);
+
+  // 首次载入时带了 #roomId?sessions=all|new（网页版点侧栏「查看全部会话 / 新建子会话」打开）：消费一次并清理 hash
+  useEffect(() => {
+    const initial = initialHashRouteRef.current;
+    if (!initial) return;
+    initialHashRouteRef.current = undefined;
+    if (initial.roomId === currentRoomId) {
+      if (initial.sessionAction === "all") setSessionPanel({ roomId: initial.roomId });
+      else if (initial.sessionAction === "create")
+        setSessionPanel({ roomId: initial.roomId, create: true });
+    }
+    if (
+      (initial.sessionId || initial.sessionAction) &&
+      window.location.hash !== `#${currentRoomId}`
+    ) {
+      window.history.replaceState(window.history.state, "", `#${currentRoomId}`);
+    }
+  }, [currentRoomId]);
+
+  // 从外部链接或宿主侧栏切到某个子会话时，等房间列表到位后核对它是否还在；不在（已被删）则退回主对话
+  useEffect(() => {
+    const pending = externalSessionRef.current;
+    if (!pending) return;
+    if (pending.roomId !== currentRoomId || sessionId !== pending.sessionId) {
+      externalSessionRef.current = undefined;
+      return;
+    }
+    const targetRoom = rooms.find((item) => item.id === currentRoomId);
+    if (!targetRoom) return;
+    externalSessionRef.current = undefined;
+    if (!targetRoom.sessions?.some((item) => item.id === pending.sessionId))
+      workspace.switchSession();
+  }, [rooms, currentRoomId, sessionId]);
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -1859,9 +1917,28 @@ export function App({
         else setRemoteLink({ route, sameTab: true });
         return;
       }
-      const roomId = roomIdFromHash();
-      if (roomId) switchRoom(roomId);
-      else
+      const hashRoute = roomRouteFromHash();
+      if (hashRoute) {
+        if (hashRoute.sessionAction === "all") {
+          switchRoom(hashRoute.roomId);
+          setSessionPanel({ roomId: hashRoute.roomId });
+          window.history.replaceState(window.history.state, "", `#${hashRoute.roomId}`);
+        } else if (hashRoute.sessionAction === "create") {
+          switchRoom(hashRoute.roomId);
+          setSessionPanel({ roomId: hashRoute.roomId, create: true });
+          window.history.replaceState(window.history.state, "", `#${hashRoute.roomId}`);
+        } else if (hashRoute.sessionId) {
+          if (hashRoute.sessionId !== "main")
+            externalSessionRef.current = {
+              roomId: hashRoute.roomId,
+              sessionId: hashRoute.sessionId,
+            };
+          selectSession(hashRoute.roomId, hashRoute.sessionId);
+          window.history.replaceState(window.history.state, "", `#${hashRoute.roomId}`);
+        } else {
+          switchRoom(hashRoute.roomId);
+        }
+      } else
         window.history.replaceState(
           window.history.state,
           "",
@@ -2126,6 +2203,25 @@ export function App({
     switchRoom(roomId);
   });
 
+  // 开在客户端「别人的服务器」里、人在宿主侧栏点了指定子会话或「查看全部会话 / 新建子会话」：直接同页切换，不重载
+  useDesktopSession(({ roomId, sessionId: nextSession, action }) => {
+    if (action === "all") {
+      switchRoom(roomId);
+      setSessionPanel({ roomId });
+      return;
+    }
+    if (action === "create") {
+      switchRoom(roomId);
+      setSessionPanel({ roomId, create: true });
+      return;
+    }
+    if (nextSession) {
+      if (nextSession !== "main") externalSessionRef.current = { roomId, sessionId: nextSession };
+      else externalSessionRef.current = undefined;
+      selectSession(roomId, nextSession);
+    }
+  });
+
   function openSchedules(trigger?: HTMLElement | null) {
     schedulesTriggerRef.current = trigger ?? null;
     closeMobilePanel(false);
@@ -2244,6 +2340,14 @@ export function App({
     clearedAt: readState.unseenClearedAt,
     onClearRooms: readState.markRoomsUnseenCleared,
   });
+  const sessionStatus = useMemo(
+    () =>
+      sessionStatuses(new Map([...activeInvocations, ...room.invocations]).values(), {
+        username,
+        isOwner,
+      }),
+    [activeInvocations, room.invocations, username, isOwner],
+  );
   // 这个页面开在桌面端「别人的服务器」窗口里时，把房间汇报给主进程：本机侧栏据此列出别人的房间
   // （见 desktop-rooms-report.ts；在浏览器里打开时没有人听）。等你处理的数用 attention.byRoom，
   // 和这个窗口自己侧栏房间行上的数一样按身份算：访客、成员不会在本机侧栏看到别人的待答数（#28）
@@ -2251,10 +2355,12 @@ export function App({
     name: meta?.name,
     rooms,
     currentRoomId,
+    currentSessionId: sessionId,
     readSeqs,
     mentionMessages,
     taskCounts: roomTaskCounts,
     attentionCounts: attention.byRoom,
+    sessionStatus,
   });
   attentionRef.current = attention;
 
@@ -2345,14 +2451,6 @@ export function App({
   };
   useAppLoadingStatus(loadingStatus);
 
-  const sessionStatus = useMemo(
-    () =>
-      sessionStatuses(new Map([...activeInvocations, ...room.invocations]).values(), {
-        username,
-        isOwner,
-      }),
-    [activeInvocations, room.invocations, username, isOwner],
-  );
   if (!username) {
     return (
       <LoginDialog
@@ -3104,6 +3202,14 @@ export function App({
                 onSelect: () => openRemoteRoom(entry),
               },
             ]),
+        ...(entry.room.sessions?.length
+          ? [
+              {
+                label: t("新建子会话"),
+                onSelect: () => openRemoteRoom(entry, { sessionAction: "create" }),
+              },
+            ]
+          : []),
         // 本机界面的开法：总开关 NATIVE_REMOTE_VIEW 关着（第 2 步能发消息之前）时没有这一项
         ...(canOpenNativeRemote && canOpenNatively(entry)
           ? [
