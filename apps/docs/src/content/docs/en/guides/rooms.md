@@ -158,8 +158,8 @@ Screenshot of the demo environment (phone, portrait); it follows the docs' light
 When several unrelated threads are active in the same room, open a top-level **sub-session** instead of mixing them in the main chat or creating a whole new room.
 
 - **Create and switch**: open a new session from a room row in the sidebar, or choose "Continue in a new session" from a message's menu. The main chat and each sub-session keep their own drafts when you switch between them, and a sub-session started from a message can jump back to the original message.
-- **Rename and delete**: the room owner can rename or delete a sub-session from its "⋯" menu. Deletion asks for confirmation and permanently removes only that sub-session's messages, task history, and attachments; the room and other sessions stay intact.
-- **Autonomous sub-sessions and concurrent runs**: in owner-initiated tasks, an agent can create a sub-session in the current room with `hive_session_create` and work across multiple sessions in parallel (up to **3** concurrent sessions per agent by default, shown in the member list).
+- **Pin, archive, and delete**: the room owner can pin, archive, or delete a sub-session from its "⋯" menu. Deletion asks for confirmation ("Delete this session?") and permanently removes only that sub-session's messages, task history, and attachments; the room and other sessions stay intact.
+- **Autonomous sub-sessions and concurrent runs**: in owner-initiated tasks, an agent can create a sub-session in the current room with `hive_session_create` and work across multiple sessions in parallel (up to **3** concurrent sessions per agent by default, 1 for OpenClaw, shown in the member list).
 
 Clicking an idle or offline agent in the member list on the right jumps directly to its latest valid message in the current room or sub-session, loading earlier history first when needed.
 

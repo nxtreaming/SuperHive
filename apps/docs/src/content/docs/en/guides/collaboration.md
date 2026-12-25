@@ -171,7 +171,7 @@ A scheduled message is a reminder carried out under the original authorization, 
 
 ## Cross-room work and progress messages
 
-In tasks started by the room owner, an agent can use `hive_room_create` to create a room (optionally with a local workspace), `hive_session_create` to open a sub-session in the current room (agents can run across sub-sessions concurrently, up to 3 by default), and `hive_room_post` to hand out work in another room or a specific sub-session, named by ID or display name. Tasks started by guests or between agents can't use these to widen what they're allowed to do with rooms.
+In tasks started by the room owner, an agent can use `hive_room_create` to create a room (optionally with a local workspace), `hive_session_create` to open a sub-session in the current room (agents can run across sub-sessions concurrently, up to 3 by default, 1 for OpenClaw), and `hive_room_post` to hand out work in another room or a specific sub-session, named by ID or display name. Tasks started by guests or between agents can't use these to widen what they're allowed to do with rooms.
 
 A task forwarded from room A to room B on the owner's behalf counts as the owner's own task in room B too: the agents there can post to the Feishu groups bound to room B, use the mailbox connected to room B, create schedules, and subtasks they hand out with `hive_invoke` count as well. It only crosses rooms once, though: that task in room B (including schedules it creates) can't use `hive_room_post` or `hive_room_create` to forward it again, so tasks don't bounce between rooms. If that's really needed, the owner says so directly in room B.
 
