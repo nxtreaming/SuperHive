@@ -33,7 +33,7 @@ description: 打开 SuperHive、建一个练习房间、接入一个只读 Agent
 
 隔离演示界面截图（裁切），展示当前入口位置，不是新一轮真实模型接入验收。
 
-![「把 Agent 接入 Hive」弹窗的第一步：最上面是内置的 Bee；「第三方 CLI」一组列出本机装好的 pi（你自己装的）、Codex、Claude Code、Copilot、OpenCode、omp、Gemini CLI、Antigravity、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness 和 Kiro CLI，名字后面是检测到的版本；CodeBuddy 找到了命令却跑不起来，在这一组里占满一行，写着找到的路径和原因，带「去修复」；Qwen Code 版本太旧，单独列在「版本太旧」一组，带「升级」；没装的 OpenClaw 在最下面「未安装」一组，带「安装」。](/media/screens/onboard.png)
+![「把 Agent 接入 Hive」弹窗的第一步：最上面是内置的 Bee；「第三方 CLI」一组列出本机装好的 pi（你自己装的）、Codex、Claude Code、Copilot、OpenCode、omp、Gemini CLI、Antigravity、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、MiniMax Code、Hermes Agent 和 Kiro CLI，名字后面是检测到的版本；CodeBuddy 找到了命令却跑不起来，在这一组里占满一行，写着找到的路径和原因，带「去修复」；Qwen Code 版本太旧，单独列在「版本太旧」一组，带「升级」；没装的 OpenClaw 在最下面「未安装」一组，带「安装」。](/media/screens/onboard.png)
 
 演示环境界面截图：人名、房间和仓库都是示例数据，会跟随文档的明暗主题切换。卡片上名字后面是这台电脑检测到的 CLI 版本；CLI 多的时候弹窗放不下，「版本太旧」「未安装」两组要往下滚才看得到（截图时把弹窗放高了）。
 

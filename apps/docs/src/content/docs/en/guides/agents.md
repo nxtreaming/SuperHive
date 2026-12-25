@@ -325,19 +325,20 @@ Click the avatar to the left of the name in its settings and pick one from the p
 
 The model and reasoning effort are set per agent and apply from the next reply, with no restart and no change to the CLI's global config on this computer. Reasoning effort defaults to "Follow CLI": nothing is passed, the same as before this setting existed. The box shows the level the CLI will actually use, for example "Medium · medium (Follow CLI)", with a line underneath saying where it was read from (Claude Code, Codex, Copilot and omp are read from their own config files in their own order of precedence). When it can't be read, the box says "Follow CLI (level unknown)".
 
-| Runtime          | How it reaches the CLI                           | Levels                                                         |
-| ---------------- | ------------------------------------------------ | -------------------------------------------------------------- |
-| Claude Code      | `--effort` on every turn                         | low, medium, high, xhigh, max                                  |
-| Codex            | `effort` on every `turn/start`                   | Listed per model (`model/list`), with the default marked       |
-| Copilot          | `--reasoning-effort` on every turn               | none to max, listed per model                                  |
-| omp              | The Thinking option of the ACP session           | Listed per model (`omp models --json`); follows model switches |
-| Grok Build       | The `reasoning_effort` option of the ACP session | low to xhigh, listed per model                                 |
-| Kimi Code        | The `thinking` option of the ACP session         | off, low to max, listed per model                              |
-| DeepSeek Harness | The `reasoning_effort` option of the ACP session | off, low, high, max                                            |
-| Bee (built-in)   | The session's thinking level                     | off to max per model; models that don't reason only have off   |
-| pi (your own)    | The session's thinking level                     | Same as Bee; "Follow CLI" reads pi's `defaultThinkingLevel`    |
+| Runtime           | How it reaches the CLI                           | Levels                                                         |
+| ----------------- | ------------------------------------------------ | -------------------------------------------------------------- |
+| Claude Code       | `--effort` on every turn                         | low, medium, high, xhigh, max                                  |
+| Codex             | `effort` on every `turn/start`                   | Listed per model (`model/list`), with the default marked       |
+| Copilot           | `--reasoning-effort` on every turn               | none to max, listed per model                                  |
+| omp               | The Thinking option of the ACP session           | Listed per model (`omp models --json`); follows model switches |
+| Grok Build        | The `reasoning_effort` option of the ACP session | low to xhigh, listed per model                                 |
+| Kimi Code         | The `thinking` option of the ACP session         | off, low to max, listed per model                              |
+| DeepSeek Harness  | The `reasoning_effort` option of the ACP session | off, low, high, max                                            |
+| Antigravity (agy) | The `thought_level` option of the ACP session    | Listed per model (e.g. low to xhigh; CLI supports none to max) |
+| Bee (built-in)    | The session's thinking level                     | off to max per model; models that don't reason only have off   |
+| pi (your own)     | The session's thinking level                     | Same as Bee; "Follow CLI" reads pi's `defaultThinkingLevel`    |
 
-OpenCode, Gemini CLI, agy, Qoder CLI, Qwen Code, CodeBuddy, Kiro CLI and OpenClaw don't support it, so their settings don't show reasoning effort. When you switch models and the new one doesn't support the current level, it drops to the highest level the new model supports that isn't above the old one. If the chosen level isn't supported by the current model, the settings say so; omp runs that turn at its previous effort and the run status explains why. When retrying a failed task with "Retry with another model", you can change only the effort, or the model and the effort together, for that one retry. The effort each turn actually used appears under "Usage this turn" in the task details.
+OpenCode, Gemini CLI, Qoder CLI, Qwen Code, CodeBuddy, MiniMax Code, Hermes Agent, Kiro CLI and OpenClaw don't support it, so their settings don't show reasoning effort. When you switch models and the new one doesn't support the current level, it drops to the highest level the new model supports that isn't above the old one. If the chosen level isn't supported by the current model, the settings say so; omp runs that turn at its previous effort and the run status explains why. When retrying a failed task with "Retry with another model", you can change only the effort, or the model and the effort together, for that one retry. The effort each turn actually used appears under "Usage this turn" in the task details.
 
 ### Agents connected with hive join
 
@@ -396,7 +397,7 @@ When you open the web app on the computer running Hive Server, "Settings" gains 
   - The `superhive` skill that ships with Hive and skills from Claude Code plugins are read-only: manage the first with `hive skill install / uninstall`, and turn plugins on or off with `/plugin` in Claude Code.
   - Changes apply to new sessions; running agents see them after a restart.
 
-![Installed agent CLIs under "Agent runtimes": one row each for Claude Code, Codex, GitHub Copilot CLI, OpenCode, Oh My Pi, OpenClaw, Gemini CLI, Antigravity CLI, Grok Build, Qoder CLI (international and CN), Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy Code, Kiro CLI, and pi, showing the current version, whether an update is available, the install path, and the source (npm, bun, or the official installer). Rows with an update have an "Update to x" button; Antigravity CLI and Kiro CLI, whose latest versions can't be looked up, have "Try updating"; OpenClaw is "Not installed" with an "Install" button; under Qwen Code an orange line says it's too old and Hive needs 0.16.0 or newer; CodeBuddy Code is marked "Installed but won't run" in red, with the reason --version failed below and a "Reinstall" button.](/media/screens/clis.png)
+![Installed agent CLIs under "Agent runtimes": one row each for Claude Code, Codex, GitHub Copilot CLI, OpenCode, Oh My Pi, OpenClaw, Gemini CLI, Antigravity CLI, Grok Build, Qoder CLI (international and CN), Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy Code, MiniMax Code, Hermes Agent, Kiro CLI, and pi, showing the current version, whether an update is available, the install path, and the source (npm, bun, or the official installer). Rows with an update have an "Update to x" button; Antigravity CLI, Hermes Agent, and Kiro CLI, whose latest versions can't be looked up, have "Try updating"; OpenClaw is "Not installed" with an "Install" button; under Qwen Code an orange line says it's too old and Hive needs 0.16.0 or newer; CodeBuddy Code is marked "Installed but won't run" in red, with the reason --version failed below and a "Reinstall" button.](/media/screens/clis.png)
 
 Screenshot of the demo environment: names, rooms, and repositories are sample data, and the image follows the docs' light/dark theme. The user directory in paths is shown as `~`.
 

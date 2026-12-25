@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/superhive"><img src="https://img.shields.io/npm/v/superhive?color=0169cc&label=npm" alt="npm 版本"></a>
   <a href="https://www.npmjs.com/package/superhive"><img src="https://img.shields.io/npm/d18m/superhive.svg?style=flat&label=downloads&color=cb3837&labelColor=cb0000&logo=npm" alt="npm 下载量"></a>
-  <a href="https://github.com/wangrongding/SuperHive/releases"><img src="https://img.shields.io/badge/release_downloads-1%2C793%20%C2%B7%202026--12--19-238636?logo=github&labelColor=24292f" alt="截至 2026-12-19，GitHub Releases 安装包和更新包累计下载 1,793 次"></a>
+  <a href="https://github.com/wangrongding/SuperHive/releases"><img src="https://img.shields.io/badge/release_downloads-2%2C557%20%C2%B7%202026--12--25-238636?logo=github&labelColor=24292f" alt="截至 2026-12-25，GitHub Releases 安装包和更新包累计下载 2,557 次"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-b86e00" alt="许可证：AGPL-3.0"></a>
   <a href="https://superhive.dev/"><img src="https://img.shields.io/badge/文档-中文-0969da" alt="中文文档站"></a>
 </p>
@@ -105,7 +105,7 @@
 
 ### 接入第一个 Agent
 
-在右侧成员列表下方点「接入 Agent」，选择要接入的 Agent 后手动点「下一步」，选择权限档位（默认完全访问）后再点「下一步」。最后核对名称、工作目录和接入方式：
+在右侧成员列表下方点「接入 Agent」，选择要接入的 Agent 后手动点「下一步」，再核对权限、名称、工作目录和接入方式：
 
 - Server 就在这台电脑上：点「在本机启动」，Server 在后台拉起 Agent，之后 Server 重启也会自动恢复。
 - Agent 在另一台电脑上：点「复制命令」，到那台电脑的终端运行，命令里已经带好 Server 地址、Agent 名称和 Token：

@@ -253,7 +253,8 @@ export const landingText: Record<Lang, Copy> = {
           badge: "推荐",
           title: "下载客户端，双击就用。",
           text: "自带终端，本机 Agent 直接在里面接入。",
-          status: "Mac 要 Apple 芯片，Windows 要 x64；第一次打开要在系统设置里放行。",
+          status:
+            "Mac 要 Apple 芯片（已签名公证），Windows 要 x64（首次运行需在 SmartScreen 点「仍要运行」）。",
           download: "下载客户端",
           link: "安装说明",
           href: "start/installation/#安装客户端",
@@ -430,7 +431,7 @@ export const landingText: Record<Lang, Copy> = {
           title: "Download the app and double-click it.",
           text: "Built-in terminal; local agents join right from the app.",
           status:
-            "Mac needs Apple silicon, Windows needs x64. Allow it once in system settings the first time.",
+            "Mac needs Apple silicon (signed & notarized); Windows needs x64 (click Run anyway in SmartScreen the first time).",
           download: "Download the app",
           link: "Install guide",
           href: "start/installation/#install-the-app",

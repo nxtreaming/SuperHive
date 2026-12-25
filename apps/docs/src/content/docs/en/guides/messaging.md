@@ -72,7 +72,7 @@ Search, jump, and task reminders help you find existing records; they don't run 
 
 When focus isn't in the input, you can also press `?` to open help, or choose "Keyboard shortcuts" in the user menu at the bottom left. By default `Enter` sends and `Shift+Enter` inserts a new line; to make `Enter` insert a new line instead, choose "Send with shortcut" under Settings → Chat and input. In an empty input, `↑/↓` cycles through messages you've sent. In the jump menu, `Tab` switches scope, arrow keys select, `Enter` opens, and `Esc` closes.
 
-Below the search box you can filter by room and by member; pick a member without typing a keyword to list what they said across rooms. Results show the sender and room, clicking one jumps to the original, and scrolling to the end loads older results.
+Below the search box you can filter by room and by member; pick a member without typing a keyword to list what they said across rooms. Results show the sender and room, clicking one jumps to the original, and scrolling to the end loads older results. Clicking an idle or offline agent in the member list on the right also jumps straight to its latest valid message in the current room or session, fetching earlier history if needed.
 
 "Mentions" gathers messages that @ you. "Agent tasks" lists tasks across rooms, with the ones that need you (questions waiting for an answer, approvals, failures, unknown results, unseen completions) listed first. The number on a room row is how many items in that room need you. A green ✓ means a task finished and you haven't looked at its result yet; the number after it is how many, and hovering shows which agents finished them. Click ✓ to jump to the earliest reply, and click again for the next one; a reply counts as seen once it stays on screen for a moment, and the ✓ count goes down. To clear them all at once, right-click the room and choose "Mark as seen" (on a group heading it's "Mark all as seen"); they disappear on your other devices too. The sidebar doesn't list "Needs you" separately by default; to show it above the room list, turn on "Show “Needs you” in the sidebar" under Settings → Notifications. When "Filter actionable tasks by agent" on the same page is set to one agent, room numbers and reminders only count that agent, and the "Rooms" heading shows "Only xx ×"; click it to go back to all agents. "Agent tasks" still lists everything. Whether system notifications pop up also depends on browser permissions and notification settings.
 
@@ -108,7 +108,7 @@ Whether system notifications can pop up depends on how you opened the page:
 | Total attachment size per message | 50 MB                     |
 | Uploads never sent with a message | Cleaned up after 24 hours |
 
-Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload.
+Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload. When a room hits its quota, the owner can click **Manage storage** on the notice or in room settings to adjust that room's attachment limit or clear older attachments (7, 30, or 90 days) without removing message text.
 
 ### Preview and download
 

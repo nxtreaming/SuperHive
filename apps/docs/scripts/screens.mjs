@@ -231,7 +231,7 @@ export const SHOTS = [
     name: "clis",
     room: "web",
     // 设置弹窗最高 720px，放不下十几个 CLI：截图时视口加高、弹窗放开到视口高，一屏看到全部（含版本太旧、没装的）
-    height: 1800,
+    height: 2050,
     prepare: [
       `__shot.click(".sidebar-settings")`,
       `__shot.click('[aria-controls="settings-panel-runtimes"]')`,

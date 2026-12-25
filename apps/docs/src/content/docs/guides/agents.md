@@ -325,19 +325,20 @@ hive join --listen 7443 --name cloud-claude --provider claude
 
 模型和思考强度都按 Agent 单独设置，保存后从下一次回复开始生效，不用重启，也不会改动这台电脑上 CLI 的全局配置。思考强度默认是「跟随 CLI」：不传参数，和没设置时一样。选择框里直接写出 CLI 现在会用哪一档，例如「中 · medium（跟随 CLI）」，下面一行小字写这一档是从哪读的（Claude Code、Codex、Copilot、omp 按各自的配置文件和优先级读）；读不到时写「跟随 CLI（读不到档位）」。
 
-| 运行时           | 怎么传给 CLI                       | 能选的档位                                          |
-| ---------------- | ---------------------------------- | --------------------------------------------------- |
-| Claude Code      | 每轮 `--effort`                    | low、medium、high、xhigh、max                       |
-| Codex            | 每轮 `turn/start` 的 `effort`      | 按模型列出（`model/list`），并标出默认档            |
-| Copilot          | 每轮 `--reasoning-effort`          | none 到 max，按模型列出                             |
-| omp              | ACP 会话的 Thinking 选项           | 按模型列出（`omp models --json`），换模型后跟着变   |
-| Grok Build       | ACP 会话的 `reasoning_effort` 选项 | low～xhigh，按模型列出                              |
-| Kimi Code        | ACP 会话的 `thinking` 选项         | off、low～max，按模型列出                           |
-| DeepSeek Harness | ACP 会话的 `reasoning_effort` 选项 | off、low、high、max                                 |
-| Bee（内置）      | 会话的思考档位                     | off～max，按模型给，不推理的模型只有 off            |
-| pi（你自己装的） | 会话的思考档位                     | 同 Bee；「跟随 CLI」读 pi 的 `defaultThinkingLevel` |
+| 运行时             | 怎么传给 CLI                       | 能选的档位                                          |
+| ------------------ | ---------------------------------- | --------------------------------------------------- |
+| Claude Code        | 每轮 `--effort`                    | low、medium、high、xhigh、max                       |
+| Codex              | 每轮 `turn/start` 的 `effort`      | 按模型列出（`model/list`），并标出默认档            |
+| Copilot            | 每轮 `--reasoning-effort`          | none 到 max，按模型列出                             |
+| omp                | ACP 会话的 Thinking 选项           | 按模型列出（`omp models --json`），换模型后跟着变   |
+| Grok Build         | ACP 会话的 `reasoning_effort` 选项 | low～xhigh，按模型列出                              |
+| Kimi Code          | ACP 会话的 `thinking` 选项         | off、low～max，按模型列出                           |
+| DeepSeek Harness   | ACP 会话的 `reasoning_effort` 选项 | off、low、high、max                                 |
+| Antigravity（agy） | ACP 会话的 `thought_level` 选项    | 按模型列出（如 low～xhigh，CLI 支持 none～max）     |
+| Bee（内置）        | 会话的思考档位                     | off～max，按模型给，不推理的模型只有 off            |
+| pi（你自己装的）   | 会话的思考档位                     | 同 Bee；「跟随 CLI」读 pi 的 `defaultThinkingLevel` |
 
-OpenCode、Gemini CLI、agy、Qoder CLI、Qwen Code、CodeBuddy、Kiro CLI 和 OpenClaw 不支持，这几种 Agent 的设置里不显示思考强度。换模型时，原来的档位新模型不支持的，自动降到新模型支持的、不高于原档的最高一档。已选的档位当前模型不支持时，设置里会标出来；omp 这一轮按原来的强度跑，并在执行状态里写明原因。失败的任务点「换个模型重试」时，也可以只换思考强度，或者模型和强度一起换，只对这一次生效。每轮实际用的强度会显示在任务详情的「本轮用量」里。
+OpenCode、Gemini CLI、Qoder CLI、Qwen Code、CodeBuddy、MiniMax Code、Hermes Agent、Kiro CLI 和 OpenClaw 不支持，这几种 Agent 的设置里不显示思考强度。换模型时，原来的档位新模型不支持的，自动降到新模型支持的、不高于原档的最高一档。已选的档位当前模型不支持时，设置里会标出来；omp 这一轮按原来的强度跑，并在执行状态里写明原因。失败的任务点「换个模型重试」时，也可以只换思考强度，或者模型和强度一起换，只对这一次生效。每轮实际用的强度会显示在任务详情的「本轮用量」里。
 
 ### 用 hive join 接进来的 Agent
 
@@ -396,7 +397,7 @@ Codex、Claude Code 的额外 MCP 可选择加载；`hive` 始终加载。MCP �
   - Hive 自带的 `superhive` skill 和 Claude Code 插件带的 skill 只能查看：前者用 `hive skill install / uninstall` 管理，后者在 Claude Code 里用 `/plugin` 整个启停。
   - 改动对新开的会话生效，正在运行的 Agent 重启后才读到。
 
-![「Agent 运行时」里的已安装 Agent CLI：Claude Code、Codex、GitHub Copilot CLI、OpenCode、Oh My Pi、OpenClaw、Gemini CLI、Antigravity CLI、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、Qwen Code、CodeBuddy Code、Kiro CLI、pi 各一行，显示当前版本、是否有新版、安装路径和来源（npm、bun 或官方安装器），有新版的带「升级到 x」按钮，查不到最新版的 Antigravity CLI、Kiro CLI 带「尝试升级」；没装的 OpenClaw 写着「未安装」、带「安装」；Qwen Code 下面用橙色写着版本太旧、需要 0.16.0 或更新才能接入；CodeBuddy Code 用红字标着「装了但跑不起来」，下面写明运行 --version 失败的原因，带「重新安装」。](/media/screens/clis.png)
+![「Agent 运行时」里的已安装 Agent CLI：Claude Code、Codex、GitHub Copilot CLI、OpenCode、Oh My Pi、OpenClaw、Gemini CLI、Antigravity CLI、Grok Build、Qoder CLI（国际版、国内版）、Kimi Code、DeepSeek Harness、Qwen Code、CodeBuddy Code、MiniMax Code、Hermes Agent、Kiro CLI、pi 各一行，显示当前版本、是否有新版、安装路径和来源（npm、bun 或官方安装器），有新版的带「升级到 x」按钮，查不到最新版的 Antigravity CLI、Hermes Agent、Kiro CLI 带「尝试升级」；没装的 OpenClaw 写着「未安装」、带「安装」；Qwen Code 下面用橙色写着版本太旧、需要 0.16.0 或更新才能接入；CodeBuddy Code 用红字标着「装了但跑不起来」，下面写明运行 --version 失败的原因，带「重新安装」。](/media/screens/clis.png)
 
 演示环境界面截图：人名、房间和仓库都是示例数据，会跟随文档的明暗主题切换。路径里的用户目录显示为 `~`。
 
