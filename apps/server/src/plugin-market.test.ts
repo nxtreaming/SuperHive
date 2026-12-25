@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { deflateRawSync } from "node:zlib";
+import multipart from "@fastify/multipart";
 import Fastify, { type FastifyInstance } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PLUGIN_V2_MEDIA_TYPE } from "@superhive/protocol";
 import { PluginMarket, type PluginMarketFetch } from "./plugin-market.js";
 import { PluginRegistry, registerPluginLocalRoutes } from "./plugins.js";
+import { extractPluginZip } from "./plugin-zip.js";
 
 const REGISTRY_URL =
   "https://raw.githubusercontent.com/wangrongding/SuperHive-Plugins/main/registry.json";
@@ -560,6 +563,421 @@ describe("插件市场（Phase 1）", () => {
       expect(res.json().code).toBe("PLUGIN_MARKET_DISABLED");
     } finally {
       await noMarketApp.close();
+    }
+  });
+});
+
+function gitBlobSha1(data: Buffer): string {
+  return createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+}
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i]!;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(
+  entries: Array<{
+    name: string;
+    data: Buffer;
+    deflate?: boolean;
+    corruptCrc?: boolean;
+    symlink?: boolean;
+  }>,
+): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const method = entry.deflate ? 8 : 0;
+    const payload = entry.deflate ? deflateRawSync(entry.data) : entry.data;
+    const crc = (crc32(entry.data) ^ (entry.corruptCrc ? 0xff : 0)) >>> 0;
+
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(entry.data.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lfh, 30);
+    locals.push(lfh, payload);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(entry.symlink ? (3 << 8) | 20 : 20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(payload.length, 20);
+    cd.writeUInt32LE(entry.data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    if (entry.symlink) cd.writeUInt32LE((0o120777 << 16) >>> 0, 38);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    centrals.push(cd);
+
+    offset += lfh.length + payload.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+function buildMultipart(filename: string, content: Buffer) {
+  const boundary = "----SuperHiveZipBoundary7MA4YWxkTrZu0gW";
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/zip\r\n\r\n`,
+    "utf8",
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    payload: Buffer.concat([head, content, tail]),
+  };
+}
+
+describe("插件自定义来源导入（Phase 2：任意 GitHub / 本地文件夹 / ZIP / 打开目录）", () => {
+  const customManifest = {
+    apiVersion: 2,
+    id: "custom-notes",
+    name: "自定义便签",
+    nameEn: "Custom Notes",
+    version: "1.0.0",
+    description: "第三方自定义插件",
+    engines: { superhive: ">=0.9.10" },
+    permissions: ["records:read", "records:write"],
+    guests: false,
+    contributes: {
+      panels: [{ id: "main", title: "便签", entry: "panel.html", placement: "side-tab" }],
+      commands: [],
+      resources: [
+        {
+          name: "notes",
+          fields: [{ name: "body", type: "text", required: true, maxLength: 200 }],
+          actions: [{ name: "add", operation: "create", fields: ["body"] }],
+        },
+      ],
+      mcpServers: [],
+    },
+  };
+
+  it("支持从任意 GitHub 仓库（根目录与多插件子目录）校验 blob SHA 导入，拦截篡改与非法扩展名", async () => {
+    const commit = "a".repeat(40);
+    const manifestBuf = Buffer.from(JSON.stringify(customManifest, null, 2), "utf8");
+    const panelBuf = Buffer.from("<!doctype html><html><body>notes</body></html>", "utf8");
+    const readmeBuf = Buffer.from("# Custom Notes\n", "utf8");
+    const licenseBuf = Buffer.from("MIT\n", "utf8");
+
+    const repoFiles = new Map<string, Buffer>([
+      ["alice/custom-notes/superhive-plugin.json", manifestBuf],
+      ["alice/custom-notes/panel.html", panelBuf],
+      ["alice/custom-notes/README.md", readmeBuf],
+      ["alice/custom-notes/LICENSE", licenseBuf],
+      ["alice/custom-notes/.gitignore", Buffer.from("node_modules\n", "utf8")],
+      ["alice/mono/plugins/custom-notes/superhive-plugin.json", manifestBuf],
+      ["alice/mono/plugins/custom-notes/panel.html", panelBuf],
+      ["alice/mono/plugins/other/superhive-plugin.json", manifestBuf],
+    ]);
+
+    let tamperPanel = false;
+    let includeEvilSh = false;
+    const ghMarket = new PluginMarket({
+      registry,
+      fetchImpl: async (url) => {
+        if (url === "https://api.github.com/repos/alice/custom-notes/commits/HEAD") {
+          return new Response(commit, { status: 200 });
+        }
+        if (url === "https://api.github.com/repos/alice/mono/commits/main") {
+          return new Response(commit, { status: 200 });
+        }
+        if (url === "https://api.github.com/repos/alice/mono/commits/HEAD") {
+          return new Response(commit, { status: 200 });
+        }
+        if (
+          url === `https://api.github.com/repos/alice/custom-notes/git/trees/${commit}?recursive=1`
+        ) {
+          const tree = [
+            {
+              path: "superhive-plugin.json",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(manifestBuf),
+              size: manifestBuf.length,
+            },
+            {
+              path: "panel.html",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(panelBuf),
+              size: panelBuf.length,
+            },
+            {
+              path: "README.md",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(readmeBuf),
+              size: readmeBuf.length,
+            },
+            {
+              path: "LICENSE",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(licenseBuf),
+              size: licenseBuf.length,
+            },
+            {
+              path: ".gitignore",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(Buffer.from("node_modules\n")),
+              size: 13,
+            },
+            ...(includeEvilSh
+              ? [
+                  {
+                    path: "run.sh",
+                    mode: "100755",
+                    type: "blob",
+                    sha: gitBlobSha1(Buffer.from("rm -rf /")),
+                    size: 8,
+                  },
+                ]
+              : []),
+          ];
+          return new Response(JSON.stringify({ tree, truncated: false }), { status: 200 });
+        }
+        if (url === `https://api.github.com/repos/alice/mono/git/trees/${commit}?recursive=1`) {
+          const tree = [
+            {
+              path: "plugins/custom-notes/superhive-plugin.json",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(manifestBuf),
+              size: manifestBuf.length,
+            },
+            {
+              path: "plugins/custom-notes/panel.html",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(panelBuf),
+              size: panelBuf.length,
+            },
+            {
+              path: "plugins/other/superhive-plugin.json",
+              mode: "100644",
+              type: "blob",
+              sha: gitBlobSha1(manifestBuf),
+              size: manifestBuf.length,
+            },
+          ];
+          return new Response(JSON.stringify({ tree, truncated: false }), { status: 200 });
+        }
+        const rawPrefix = "https://raw.githubusercontent.com/";
+        if (url.startsWith(rawPrefix)) {
+          const rest = url.slice(rawPrefix.length).replace(`/${commit}/`, "/");
+          const data = repoFiles.get(rest);
+          if (data) {
+            const body = tamperPanel && rest.endsWith("panel.html") ? Buffer.from("hacked") : data;
+            return new Response(new Uint8Array(body), { status: 200 });
+          }
+        }
+        return new Response("not found", { status: 404 });
+      },
+      now: () => clock,
+    });
+
+    // 1. 单插件根目录仓库导入成功，自动跳过 LICENSE/.gitignore，且不自动启用
+    const res1 = await ghMarket.installFromGitHub({ spec: "alice/custom-notes" });
+    expect(res1.plugin).toMatchObject({
+      id: "custom-notes",
+      state: "needs-approval",
+      source: { kind: "github", repository: "alice/custom-notes", commit, subdir: "" },
+    });
+    expect(existsSync(path.join(dir, "custom-notes", "LICENSE"))).toBe(false);
+    expect(existsSync(path.join(dir, ".grants.json"))).toBe(false);
+
+    // 2. 多插件仓库未指明子目录时，给出候选目录提示
+    await expect(ghMarket.installFromGitHub({ spec: "alice/mono" })).rejects.toMatchObject({
+      code: "PLUGIN_INVALID",
+    });
+
+    // 3. 完整 GitHub URL 指定子目录导入成功
+    const res2 = await ghMarket.installFromGitHub({
+      spec: "https://github.com/alice/mono/tree/main/plugins/custom-notes",
+    });
+    expect(res2.updated).toBe(true);
+    expect(res2.installedFrom).toMatchObject({
+      kind: "github",
+      repository: "alice/mono",
+      ref: "main",
+      subdir: "plugins/custom-notes",
+    });
+
+    // 4. blob SHA-1 篡改拦截
+    tamperPanel = true;
+    await expect(ghMarket.installFromGitHub({ spec: "alice/custom-notes" })).rejects.toMatchObject({
+      code: "PLUGIN_MARKET_INTEGRITY_FAILED",
+    });
+    tamperPanel = false;
+
+    // 5. 不允许的文件类型拦截
+    includeEvilSh = true;
+    await expect(ghMarket.installFromGitHub({ spec: "alice/custom-notes" })).rejects.toMatchObject({
+      code: "PLUGIN_MARKET_INTEGRITY_FAILED",
+    });
+  });
+
+  it("支持本机文件夹导入、ZIP 上传导入与打开插件目录，并拦截 Zip Slip / 软链 / 炸弹 / 远端越权", async () => {
+    const openDirSpy = vi.fn(async () => undefined);
+    const phase2App = Fastify();
+    await phase2App.register(multipart);
+    registerPluginLocalRoutes(phase2App, {
+      registry,
+      market,
+      authorizeLocal: (request, reply) => {
+        if (request.headers["x-local"] === "1" || request.headers["x-device"] === "1") return true;
+        void reply.code(403).send({ code: "LOCAL_ONLY" });
+        return false;
+      },
+      authorizeHere: (request, reply) => {
+        if (request.headers["x-local"] === "1") return true;
+        void reply.code(403).send({ code: "HOST_ONLY" });
+        return false;
+      },
+      openDir: openDirSpy,
+    });
+    await phase2App.ready();
+
+    const srcFolder = mkdtempSync(path.join(tmpdir(), "hive-local-plugin-src-"));
+    try {
+      const manifestText = JSON.stringify(customManifest, null, 2);
+      const panelText = "<!doctype html><html><body>local</body></html>";
+      writeFileSync(path.join(srcFolder, "superhive-plugin.json"), manifestText);
+      writeFileSync(path.join(srcFolder, "panel.html"), panelText);
+      writeFileSync(path.join(srcFolder, ".DS_Store"), "junk");
+
+      // 远端设备不能读宿主机文件夹路径或打开宿主机目录
+      expect(
+        (
+          await phase2App.inject({
+            method: "POST",
+            url: "/api/local/plugins/install",
+            headers: { "x-device": "1" },
+            payload: { source: "folder", dir: srcFolder },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await phase2App.inject({
+            method: "POST",
+            url: "/api/local/plugins/open-dir",
+            headers: { "x-device": "1" },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      // 本机房主打开插件目录
+      const opened = await phase2App.inject({
+        method: "POST",
+        url: "/api/local/plugins/open-dir",
+        headers: localHeaders,
+      });
+      expect(opened.statusCode).toBe(200);
+      expect(openDirSpy).toHaveBeenCalledWith(dir);
+
+      // 本机文件夹导入成功
+      const fromFolder = await phase2App.inject({
+        method: "POST",
+        url: "/api/local/plugins/install",
+        headers: localHeaders,
+        payload: { source: "folder", dir: srcFolder },
+      });
+      expect(fromFolder.statusCode).toBe(200);
+      expect(fromFolder.json().plugin).toMatchObject({
+        id: "custom-notes",
+        state: "needs-approval",
+        source: { kind: "local", origin: "folder" },
+      });
+
+      // 本地目录含软链被拒绝
+      symlinkSync("/etc/hosts", path.join(srcFolder, "link.txt"));
+      const symRes = await phase2App.inject({
+        method: "POST",
+        url: "/api/local/plugins/install",
+        headers: localHeaders,
+        payload: { source: "folder", dir: srcFolder },
+      });
+      expect(symRes.statusCode).toBe(422);
+
+      // ZIP 上传导入（带单层顶层目录 + macOS __MACOSX 垃圾 + DEFLATE 压缩）
+      const validZip = buildZip([
+        { name: "__MACOSX/._custom-notes", data: Buffer.from("mac"), deflate: false },
+        { name: "custom-notes/.DS_Store", data: Buffer.from("ds"), deflate: false },
+        {
+          name: "custom-notes/superhive-plugin.json",
+          data: Buffer.from(manifestText),
+          deflate: true,
+        },
+        { name: "custom-notes/panel.html", data: Buffer.from(panelText), deflate: true },
+      ]);
+      const mp = buildMultipart("custom-notes.zip", validZip);
+      const fromZip = await phase2App.inject({
+        method: "POST",
+        url: "/api/local/plugins/import-zip",
+        headers: { ...localHeaders, "content-type": mp.contentType },
+        payload: mp.payload,
+      });
+      expect(fromZip.statusCode).toBe(200);
+      expect(fromZip.json()).toMatchObject({
+        updated: true,
+        plugin: {
+          id: "custom-notes",
+          state: "needs-approval",
+          source: { kind: "local", origin: "zip", label: "custom-notes.zip" },
+        },
+      });
+
+      // ZIP 安全用例：Zip Slip / 软链 / CRC 损坏 / ZIP 炸弹 / 禁止扩展名
+      expect(() =>
+        extractPluginZip(buildZip([{ name: "../escape.js", data: Buffer.from("x") }])),
+      ).toThrow(/逃逸/);
+      expect(() =>
+        extractPluginZip(
+          buildZip([{ name: "link.js", data: Buffer.from("/etc/passwd"), symlink: true }]),
+        ),
+      ).toThrow(/软链/);
+      expect(() =>
+        extractPluginZip(
+          buildZip([{ name: "panel.html", data: Buffer.from("abc"), corruptCrc: true }]),
+        ),
+      ).toThrow(/CRC-32/);
+      expect(() =>
+        extractPluginZip(buildZip([{ name: "evil.sh", data: Buffer.from("echo 1") }])),
+      ).toThrow(/不允许的文件类型/);
+      // ZIP 炸弹：声明 1.5 MB 全 0 压缩后很小，直接被拦截
+      expect(() =>
+        extractPluginZip(
+          buildZip([{ name: "panel.js", data: Buffer.alloc(1_500_000, 0), deflate: true }]),
+        ),
+      ).toThrow(/上限/);
+    } finally {
+      await phase2App.close();
+      rmSync(srcFolder, { recursive: true, force: true });
     }
   });
 });

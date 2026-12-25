@@ -3,6 +3,7 @@ import { compareSemver } from "./plugin-manifest.js";
 import {
   isAllowedPluginFileExt,
   isSafePluginRelativePath,
+  parseGitHubPluginSpec,
   pluginInstallRequestSchema,
   pluginRegistrySchema,
 } from "./plugin-market.js";
@@ -98,6 +99,51 @@ describe("plugin-market protocol", () => {
     expect(
       pluginInstallRequestSchema.safeParse({ source: "registry", pluginId: "../evil" }).success,
     ).toBe(false);
+    expect(
+      pluginInstallRequestSchema.safeParse({
+        source: "github",
+        spec: "wangrongding/SuperHive-Plugins/plugins/kanban",
+      }).success,
+    ).toBe(true);
+    expect(
+      pluginInstallRequestSchema.safeParse({ source: "folder", dir: "/tmp/my-plugin" }).success,
+    ).toBe(true);
+  });
+
+  it("parses GitHub shorthand and full URLs while rejecting unsafe specs", () => {
+    expect(parseGitHubPluginSpec("alice/my-plugin")).toEqual({ repository: "alice/my-plugin" });
+    expect(parseGitHubPluginSpec("alice/my-plugin@v1.2.0")).toEqual({
+      repository: "alice/my-plugin",
+      ref: "v1.2.0",
+    });
+    expect(parseGitHubPluginSpec("wangrongding/SuperHive-Plugins/plugins/kanban@main")).toEqual({
+      repository: "wangrongding/SuperHive-Plugins",
+      ref: "main",
+      subdir: "plugins/kanban",
+    });
+    expect(
+      parseGitHubPluginSpec(
+        "https://github.com/wangrongding/SuperHive-Plugins/tree/main/plugins/bookmarks",
+      ),
+    ).toEqual({
+      repository: "wangrongding/SuperHive-Plugins",
+      ref: "main",
+      subdir: "plugins/bookmarks",
+    });
+    expect(
+      parseGitHubPluginSpec(
+        "https://github.com/wangrongding/SuperHive-Plugins/blob/main/plugins/kanban/superhive-plugin.json",
+      ),
+    ).toEqual({
+      repository: "wangrongding/SuperHive-Plugins",
+      ref: "main",
+      subdir: "plugins/kanban",
+    });
+    expect(parseGitHubPluginSpec("http://github.com/a/b")).toBeUndefined();
+    expect(parseGitHubPluginSpec("https://evil.com/a/b")).toBeUndefined();
+    expect(parseGitHubPluginSpec("alice/repo/../escape")).toBeUndefined();
+    expect(parseGitHubPluginSpec("alice/repo/.hidden")).toBeUndefined();
+    expect(parseGitHubPluginSpec("alice/repo@--bad")).toBeUndefined();
   });
 
   it("compares semver versions including prereleases", () => {

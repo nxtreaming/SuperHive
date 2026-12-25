@@ -203,13 +203,136 @@ export const pluginMarketResponseSchema = z.object({
 });
 export type PluginMarketResponse = z.infer<typeof pluginMarketResponseSchema>;
 
-export const pluginInstallRequestSchema = z
-  .object({
-    source: z.literal("registry"),
-    pluginId: pluginIdSchema,
-  })
-  .strict();
+export const PLUGIN_GITHUB_REPO_PATTERN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+export const PLUGIN_GITHUB_REF_PATTERN = /^[A-Za-z0-9._/-]{1,120}$/;
+
+export function isSafeGitHubRef(value: string): boolean {
+  if (!PLUGIN_GITHUB_REF_PATTERN.test(value)) return false;
+  if (
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.startsWith("-") ||
+    value.includes("..") ||
+    value.includes("//") ||
+    value.endsWith(".lock")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export type ParsedGitHubPluginSpec = {
+  repository: string;
+  ref?: string;
+  subdir?: string;
+};
+
+/**
+ * 解析用户输入或外部传入的 GitHub 插件地址，支持：
+ * - `owner/repo`
+ * - `owner/repo@ref`
+ * - `owner/repo/plugins/my-plugin`
+ * - `owner/repo/plugins/my-plugin@ref`
+ * - `https://github.com/owner/repo`
+ * - `https://github.com/owner/repo/tree/<ref>/<subdir>`
+ * - `https://github.com/owner/repo/blob/<ref>/<subdir>/superhive-plugin.json`
+ */
+export function parseGitHubPluginSpec(raw: string): ParsedGitHubPluginSpec | undefined {
+  const input = raw.trim();
+  if (!input || input.length > 400 || CONTROL.test(input) || input.includes("\\")) return undefined;
+
+  if (/^https?:\/\//i.test(input)) {
+    let url: URL;
+    try {
+      url = new URL(input);
+    } catch {
+      return undefined;
+    }
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== "https:" || (host !== "github.com" && host !== "www.github.com")) {
+      return undefined;
+    }
+    if (url.search || url.hash) return undefined;
+    const segments = url.pathname
+      .replace(/^\/+|\/+$/g, "")
+      .split("/")
+      .filter(Boolean);
+    if (segments.length < 2) return undefined;
+    const owner = segments[0]!;
+    const repo = segments[1]!.replace(/\.git$/i, "");
+    const repository = `${owner}/${repo}`;
+    if (!PLUGIN_GITHUB_REPO_PATTERN.test(repository)) return undefined;
+    if (segments.length === 2) return { repository };
+
+    const kind = segments[2];
+    if ((kind === "tree" || kind === "blob") && segments.length >= 4) {
+      const ref = decodeURIComponent(segments[3]!);
+      if (!isSafeGitHubRef(ref)) return undefined;
+      let rest = segments.slice(4).map((part) => decodeURIComponent(part));
+      if (kind === "blob" && rest.at(-1) === "superhive-plugin.json") {
+        rest = rest.slice(0, -1);
+      }
+      if (rest.length === 0) return { repository, ref };
+      const subdir = rest.join("/");
+      if (!isSafePluginRelativePath(subdir)) return undefined;
+      return { repository, ref, subdir };
+    }
+    return undefined;
+  }
+
+  let body = input.replace(/^\/+|\/+$/g, "");
+  let ref: string | undefined;
+  const at = body.lastIndexOf("@");
+  if (at > 0) {
+    ref = body.slice(at + 1);
+    body = body.slice(0, at);
+    if (!isSafeGitHubRef(ref)) return undefined;
+  }
+  const segments = body.split("/").filter(Boolean);
+  if (segments.length < 2) return undefined;
+  const owner = segments[0]!;
+  const repo = segments[1]!.replace(/\.git$/i, "");
+  const repository = `${owner}/${repo}`;
+  if (!PLUGIN_GITHUB_REPO_PATTERN.test(repository)) return undefined;
+  let rest = segments.slice(2);
+  if (rest.at(-1) === "superhive-plugin.json") rest = rest.slice(0, -1);
+  if (rest.length === 0) return ref ? { repository, ref } : { repository };
+  const subdir = rest.join("/");
+  if (!isSafePluginRelativePath(subdir)) return undefined;
+  return ref ? { repository, ref, subdir } : { repository, subdir };
+}
+
+export const pluginInstallRequestSchema = z.discriminatedUnion("source", [
+  z
+    .object({
+      source: z.literal("registry"),
+      pluginId: pluginIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      source: z.literal("github"),
+      /** `owner/repo`、`owner/repo/path@ref` 或完整 `https://github.com/...` 地址 */
+      spec: z.string().trim().min(3).max(400),
+      subdir: z.string().trim().refine(isSafePluginRelativePath, "子目录路径不合法").optional(),
+      ref: z.string().trim().refine(isSafeGitHubRef, "分支或标签不合法").optional(),
+    })
+    .strict(),
+  z
+    .object({
+      source: z.literal("folder"),
+      dir: z.string().trim().min(1).max(1024),
+    })
+    .strict(),
+]);
 export type PluginInstallRequest = z.infer<typeof pluginInstallRequestSchema>;
+
+export const pluginOpenDirResponseSchema = z.object({
+  opened: z.boolean(),
+  dir: z.string(),
+});
+export type PluginOpenDirResponse = z.infer<typeof pluginOpenDirResponseSchema>;
 
 export const pluginInstallResponseSchema = z.object({
   plugin: localPluginSchema,

@@ -18,6 +18,7 @@ import type {
   PluginInstallResponse,
   PluginMarketResponse,
   PluginMcpProvider,
+  PluginOpenDirResponse,
   PluginUninstallResponse,
   KeepAwakeSettings,
   KeepAwakeState,
@@ -370,6 +371,7 @@ export type LocalAgentsState = {
   plugins(): Promise<{
     rooms?: PluginRoomOption[];
     dir: string;
+    canOpenDir?: boolean;
     mcpProviders: PluginMcpProvider[];
     plugins: LocalPlugin[];
   }>;
@@ -378,6 +380,13 @@ export type LocalAgentsState = {
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
   pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
   installPlugin(pluginId: string): Promise<PluginInstallResponse>;
+  installPluginFromGitHub(
+    spec: string,
+    options?: { subdir?: string; ref?: string },
+  ): Promise<PluginInstallResponse>;
+  installPluginFromFolder(dir: string): Promise<PluginInstallResponse>;
+  importPluginZip(file: File): Promise<PluginInstallResponse>;
+  openPluginsDir(): Promise<PluginOpenDirResponse>;
   uninstallPlugin(id: string): Promise<PluginUninstallResponse>;
   /** 本机：故障单、经验库、规则提议与派修设置 */
   incidents(): Promise<IncidentsResponse>;
@@ -694,7 +703,9 @@ export function useLocalAgents(
           ...(credentialMode === "device" && deviceRef.current
             ? { Authorization: `Bearer ${deviceRef.current}` }
             : { "X-Hive-Owner": tokenRef.current ?? "" }),
-          ...(init.body ? { "Content-Type": "application/json" } : {}),
+          ...(init.body && !(init.body instanceof FormData)
+            ? { "Content-Type": "application/json" }
+            : {}),
           ...extra,
         },
       });
@@ -1384,6 +1395,7 @@ export function useLocalAgents(
     const response = await request("/api/local/plugins", {}, { Accept: PLUGIN_ACCEPT });
     return (await response.json()) as {
       dir: string;
+      canOpenDir?: boolean;
       mcpProviders?: PluginMcpProvider[];
       rooms?: PluginRoomOption[];
       plugins: LocalPlugin[];
@@ -1441,6 +1453,53 @@ export function useLocalAgents(
     },
     [request],
   );
+  const installPluginFromGitHub = useCallback(
+    async (spec: string, options?: { subdir?: string; ref?: string }) => {
+      const response = await request(
+        "/api/local/plugins/install",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            source: "github",
+            spec,
+            ...(options?.subdir ? { subdir: options.subdir } : {}),
+            ...(options?.ref ? { ref: options.ref } : {}),
+          }),
+        },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const installPluginFromFolder = useCallback(
+    async (dir: string) => {
+      const response = await request(
+        "/api/local/plugins/install",
+        { method: "POST", body: JSON.stringify({ source: "folder", dir }) },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const importPluginZip = useCallback(
+    async (file: File) => {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await request(
+        "/api/local/plugins/import-zip",
+        { method: "POST", body: form },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const openPluginsDir = useCallback(async () => {
+    const response = await request("/api/local/plugins/open-dir", { method: "POST" });
+    return (await response.json()) as PluginOpenDirResponse;
+  }, [request]);
   const uninstallPlugin = useCallback(
     async (id: string) => {
       const response = await request(`/api/local/plugins/${encodeURIComponent(id)}`, {
@@ -2111,6 +2170,10 @@ export function useLocalAgents(
     setPluginMcp,
     pluginMarket,
     installPlugin,
+    installPluginFromGitHub,
+    installPluginFromFolder,
+    importPluginZip,
+    openPluginsDir,
     uninstallPlugin,
     createRemoteJoin,
     remoteJoinAction,

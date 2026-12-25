@@ -1117,6 +1117,8 @@ export function registerLocalAgentRoutes(
       registry: rooms.plugins,
       ...(rooms.pluginMarket ? { market: rooms.pluginMarket } : {}),
       authorizeLocal: (request, reply) => Boolean(authorize(request, reply, "owner", true)),
+      authorizeHere: (request, reply) => Boolean(authorize(request, reply, "here", true)),
+      openDir: (dir) => (rooms.openWithDefaultApp ?? openWithDefaultApp)(dir),
       audit: (action, id, detail) =>
         app.log.info({ plugin: id, action, detail }, "plugin local action"),
     });

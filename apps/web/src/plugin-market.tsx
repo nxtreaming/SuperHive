@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react";
+import { useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   PluginMarketCategory,
   PluginMarketItem,
@@ -6,6 +6,7 @@ import type {
   PluginPermission,
 } from "@superhive/protocol";
 import { Button } from "./button";
+import { desktopBridge } from "./desktop-bridge";
 import { getLocale, t } from "./i18n";
 import { Input } from "./input";
 import { Pressable } from "./pressable";
@@ -53,22 +54,43 @@ export function PluginMarketBrowser({
   loading,
   error,
   actingId,
+  canImportFolder,
+  importOpen,
+  onToggleImport,
   permissionLabels,
   onRetry,
   onInstall,
+  onImportGitHub,
+  onImportFolder,
+  onImportZip,
   onManage,
 }: {
   market: PluginMarketResponse | undefined;
   loading: boolean;
   error: string | undefined;
   actingId: string | undefined;
+  canImportFolder: boolean;
+  importOpen: boolean;
+  onToggleImport: () => void;
   permissionLabels: Record<PluginPermission, { label: string; detail: string }>;
   onRetry: () => void;
   onInstall: (item: PluginMarketItem) => void;
+  onImportGitHub: (spec: string) => void;
+  onImportFolder: (dir: string) => void;
+  onImportZip: (file: File) => void;
   onManage: (pluginId: string) => void;
 }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
+  const [importMode, setImportMode] = useState<"github" | "local">("github");
+  const [githubSpec, setGithubSpec] = useState("");
+  const [folderPath, setFolderPath] = useState("");
+  const zipInputRef = useRef<HTMLInputElement>(null);
+
+  const desktopFolders = desktopBridge()?.folders;
+  const importingGitHub = actingId === "__import_github__";
+  const importingFolder = actingId === "__import_folder__";
+  const importingZip = actingId === "__import_zip__";
 
   const categoryMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -97,19 +119,191 @@ export function PluginMarketBrowser({
     });
   }, [market?.plugins, category, query]);
 
+  const customImportPanel = (
+    <div className={`plugin-custom-import${importOpen ? " open" : ""}`}>
+      <div className="plugin-custom-import-head">
+        <div>
+          <strong>{t("从 GitHub 或本地导入")}</strong>
+          <small>
+            {t("无需经过官方审核，可直接安装任意公开 GitHub 插件仓库、本机文件夹或 .zip 包。")}
+          </small>
+        </div>
+        <Button
+          size="sm"
+          variant={importOpen ? "ghost" : "secondary"}
+          aria-expanded={importOpen}
+          onClick={onToggleImport}
+        >
+          {importOpen ? t("收起") : t("导入自定义插件")}
+        </Button>
+      </div>
+
+      {importOpen && (
+        <div className="plugin-custom-import-body">
+          <div className="plugin-import-modes" role="tablist" aria-label={t("自定义导入方式")}>
+            <Pressable
+              role="tab"
+              aria-selected={importMode === "github"}
+              className={importMode === "github" ? "active" : ""}
+              onClick={() => setImportMode("github")}
+            >
+              {t("从 GitHub 导入")}
+            </Pressable>
+            <Pressable
+              role="tab"
+              aria-selected={importMode === "local"}
+              className={importMode === "local" ? "active" : ""}
+              onClick={() => setImportMode("local")}
+            >
+              {t("从本地导入")}
+            </Pressable>
+          </div>
+
+          {importMode === "github" ? (
+            <form
+              className="plugin-import-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const value = githubSpec.trim();
+                if (value) onImportGitHub(value);
+              }}
+            >
+              <div className="plugin-import-row">
+                <Input
+                  size="sm"
+                  className="plugin-import-input"
+                  aria-label={t("GitHub 仓库地址")}
+                  placeholder={t("owner/repo、owner/repo/plugins/my-plugin 或完整 GitHub 链接")}
+                  value={githubSpec}
+                  disabled={Boolean(actingId)}
+                  onChange={(event) => setGithubSpec(event.target.value)}
+                  onClear={() => setGithubSpec("")}
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="primary"
+                  loading={importingGitHub}
+                  disabled={Boolean(actingId) || !githubSpec.trim()}
+                >
+                  {t("导入")}
+                </Button>
+              </div>
+              <p className="settings-note warning plugin-import-note">
+                {t(
+                  "来自第三方仓库的插件不会自动启用；导入后会切到「已安装」页签，请核对权限清单后再批准。",
+                )}
+              </p>
+            </form>
+          ) : (
+            <div className="plugin-import-local">
+              <div className="plugin-import-zip-row">
+                <input
+                  ref={zipInputRef}
+                  type="file"
+                  accept=".zip,application/zip"
+                  className="sr-only"
+                  aria-label={t("上传 .zip 插件包")}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) onImportZip(file);
+                  }}
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={importingZip}
+                  disabled={Boolean(actingId)}
+                  onClick={() => zipInputRef.current?.click()}
+                >
+                  {t("上传 .zip 插件包")}
+                </Button>
+                <small>{t("支持包含 superhive-plugin.json 的 .zip 压缩包（最大 5 MB）。")}</small>
+              </div>
+
+              {canImportFolder && (
+                <form
+                  className="plugin-import-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const value = folderPath.trim();
+                    if (value) onImportFolder(value);
+                  }}
+                >
+                  <div className="plugin-import-row">
+                    <Input
+                      size="sm"
+                      className="plugin-import-input"
+                      aria-label={t("本地插件文件夹路径")}
+                      placeholder={t("本机插件文件夹路径，例如 ~/my-plugin")}
+                      value={folderPath}
+                      disabled={Boolean(actingId)}
+                      onChange={(event) => setFolderPath(event.target.value)}
+                      onClear={() => setFolderPath("")}
+                    />
+                    {desktopFolders && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={Boolean(actingId)}
+                        onClick={async () => {
+                          const picked = await desktopFolders.pick({
+                            defaultPath: folderPath.trim() || null,
+                          });
+                          if (!picked.canceled && picked.path) setFolderPath(picked.path);
+                        }}
+                      >
+                        {t("选择文件夹")}
+                      </Button>
+                    )}
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="secondary"
+                      loading={importingFolder}
+                      disabled={Boolean(actingId) || !folderPath.trim()}
+                    >
+                      {t("从文件夹导入")}
+                    </Button>
+                  </div>
+                </form>
+              )}
+
+              <p className="settings-note plugin-import-note">
+                {t(
+                  "导入前会自动校验清单、文件类型白名单与路径安全；导入后仍需在「已安装」页签批准启用。",
+                )}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
   if (loading && !market) {
-    return <p className="settings-note plugin-market-empty">{t("正在加载插件市场…")}</p>;
+    return (
+      <div className="plugin-market">
+        {customImportPanel}
+        <p className="settings-note plugin-market-empty">{t("正在加载插件市场…")}</p>
+      </div>
+    );
   }
 
   if (error && !market) {
     return (
-      <div className="plugin-market-error">
-        <p className="settings-note error" role="alert">
-          {error}
-        </p>
-        <Button size="sm" variant="secondary" onClick={onRetry}>
-          {t("重试")}
-        </Button>
+      <div className="plugin-market">
+        {customImportPanel}
+        <div className="plugin-market-error">
+          <p className="settings-note error" role="alert">
+            {error}
+          </p>
+          <Button size="sm" variant="secondary" onClick={onRetry}>
+            {t("重试")}
+          </Button>
+        </div>
       </div>
     );
   }
@@ -118,6 +312,8 @@ export function PluginMarketBrowser({
 
   return (
     <div className="plugin-market">
+      {customImportPanel}
+
       <div className="plugin-market-bar">
         <Input
           type="search"
@@ -294,9 +490,7 @@ export function PluginMarketBrowser({
       <p className="settings-note plugin-market-foot">
         {t(
           "安装只会校验文件并保存到本机插件目录，不会自动启用；启用前需在「已安装」页签批准权限。索引源：{0}",
-          {
-            0: market.repository,
-          },
+          { 0: market.repository },
         )}
       </p>
     </div>

@@ -17,6 +17,7 @@ import {
 import path from "node:path";
 import {
   PLUGIN_MANIFEST_FILE,
+  PLUGIN_MARKET_MAX_TOTAL_BYTES,
   PLUGIN_RESERVED_IDS,
   PLUGIN_SOURCE_FILE,
   PLUGIN_V2_MEDIA_TYPE,
@@ -114,6 +115,13 @@ type Loaded =
 export type PluginMarketService = {
   list(options?: { refresh?: boolean }): Promise<PluginMarketResponse>;
   install(pluginId: string): Promise<PluginInstallResponse>;
+  installFromGitHub(input: {
+    spec: string;
+    subdir?: string;
+    ref?: string;
+  }): Promise<PluginInstallResponse>;
+  installFromFolder(dir: string): Promise<PluginInstallResponse>;
+  installFromZip(archive: Buffer, filename?: string): Promise<PluginInstallResponse>;
 };
 
 /**
@@ -689,13 +697,16 @@ const setMcpBodySchema = z.object({
   providers: z.array(z.enum(pluginMcpProviders)).max(pluginMcpProviders.length),
 });
 
-/** 本机房主管理插件：列出、批准、撤销、逐个确认 MCP、插件市场安装/更新与卸载 */
+/** 本机房主管理插件：列出、批准、撤销、逐个确认 MCP、插件市场安装/更新、自定义导入与卸载 */
 export function registerPluginLocalRoutes(
   app: FastifyInstance,
   options: {
     registry: PluginRegistry;
     market?: PluginMarketService;
     authorizeLocal: (request: FastifyRequest, reply: FastifyReply) => boolean;
+    /** 仅允许在 Server 所在本机执行的操作（打开目录、读取本机文件夹路径） */
+    authorizeHere?: (request: FastifyRequest, reply: FastifyReply) => boolean;
+    openDir?: (dir: string) => Promise<void>;
     audit?: (
       action: "grant" | "revoke" | "mcp" | "install" | "update" | "uninstall",
       id: string,
@@ -704,6 +715,7 @@ export function registerPluginLocalRoutes(
   },
 ): void {
   const { registry, market, authorizeLocal } = options;
+  const authorizeHere = options.authorizeHere ?? authorizeLocal;
   const fail = (reply: FastifyReply, error: unknown) => {
     if (error instanceof PluginError)
       return reply
@@ -715,6 +727,7 @@ export function registerPluginLocalRoutes(
     if (!authorizeLocal(request, reply)) return reply;
     return reply.header("Cache-Control", "no-store").send({
       dir: registry.dir,
+      canOpenDir: Boolean(options.openDir),
       mcpProviders: registry.canWriteMcp ? pluginMcpProviders : [],
       plugins: forClient(request, registry.list()),
       rooms: registry.rooms().map(({ id, name, createdAt }) => ({ id, name, createdAt })),
@@ -738,24 +751,108 @@ export function registerPluginLocalRoutes(
     },
   );
   app.post("/api/local/plugins/install", async (request, reply) => {
+    const body = pluginInstallRequestSchema.safeParse(request.body);
+    if (!body.success) {
+      if (!authorizeLocal(request, reply)) return reply;
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "安装参数不合法。" });
+    }
+    // 从本机文件夹导入只能由 Server 所在本机操作，防止远端设备探测宿主机路径
+    if (body.data.source === "folder") {
+      if (!authorizeHere(request, reply)) return reply;
+    } else if (!authorizeLocal(request, reply)) {
+      return reply;
+    }
+    if (!market)
+      return reply
+        .code(404)
+        .send({ code: "PLUGIN_MARKET_DISABLED", message: "这台 Server 未启用插件市场。" });
+    try {
+      let result: PluginInstallResponse;
+      if (body.data.source === "registry") {
+        result = await market.install(body.data.pluginId);
+      } else if (body.data.source === "github") {
+        result = await market.installFromGitHub({
+          spec: body.data.spec,
+          ...(body.data.subdir ? { subdir: body.data.subdir } : {}),
+          ...(body.data.ref ? { ref: body.data.ref } : {}),
+        });
+      } else {
+        result = await market.installFromFolder(body.data.dir);
+      }
+      const sourceDetail =
+        result.installedFrom.kind === "registry"
+          ? [result.installedFrom.repository, result.installedFrom.version]
+          : result.installedFrom.kind === "github"
+            ? [`github:${result.installedFrom.repository}`, result.installedFrom.commit.slice(0, 7)]
+            : [`local:${result.installedFrom.origin}`, result.installedFrom.label];
+      options.audit?.(result.updated ? "update" : "install", result.plugin.id, sourceDetail);
+      return result;
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.post("/api/local/plugins/import-zip", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;
     if (!market)
       return reply
         .code(404)
         .send({ code: "PLUGIN_MARKET_DISABLED", message: "这台 Server 未启用插件市场。" });
-    const body = pluginInstallRequestSchema.safeParse(request.body);
-    if (!body.success)
-      return reply.code(400).send({ code: "BAD_REQUEST", message: "安装参数不合法。" });
+    if (typeof request.isMultipart !== "function" || !request.isMultipart()) {
+      return reply
+        .code(400)
+        .send({ code: "BAD_REQUEST", message: "请使用 multipart/form-data 上传 .zip 插件包。" });
+    }
+    const file = await request.file({
+      limits: { fileSize: PLUGIN_MARKET_MAX_TOTAL_BYTES, files: 1 },
+    });
+    if (!file) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "缺少上传的 .zip 文件。" });
+    }
+    const chunks: Buffer[] = [];
+    let received = 0;
     try {
-      const result = await market.install(body.data.pluginId);
+      for await (const chunk of file.file) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        received += buf.length;
+        if (received > PLUGIN_MARKET_MAX_TOTAL_BYTES) {
+          file.file.resume();
+          return reply.code(422).send({
+            code: "PLUGIN_MARKET_INTEGRITY_FAILED",
+            message: "ZIP 压缩包超过 5 MB 大小限制。",
+          });
+        }
+        chunks.push(buf);
+      }
+      if (file.file.truncated) {
+        return reply.code(422).send({
+          code: "PLUGIN_MARKET_INTEGRITY_FAILED",
+          message: "ZIP 压缩包超过 5 MB 大小限制。",
+        });
+      }
+    } catch {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "读取上传的 ZIP 文件失败。" });
+    }
+    try {
+      const result = await market.installFromZip(Buffer.concat(chunks), file.filename);
       options.audit?.(result.updated ? "update" : "install", result.plugin.id, [
-        result.installedFrom.repository,
-        result.installedFrom.version,
+        "local:zip",
+        file.filename || "plugin.zip",
       ]);
       return result;
     } catch (error) {
       return fail(reply, error);
     }
+  });
+  app.post("/api/local/plugins/open-dir", async (request, reply) => {
+    if (!authorizeHere(request, reply)) return reply;
+    if (!options.openDir) {
+      return reply
+        .code(404)
+        .send({ code: "PLUGIN_MARKET_DISABLED", message: "不支持打开插件目录。" });
+    }
+    mkdirSync(registry.dir, { recursive: true });
+    await options.openDir(registry.dir);
+    return { opened: true, dir: registry.dir };
   });
   app.delete<{ Params: { id: string } }>("/api/local/plugins/:id", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;

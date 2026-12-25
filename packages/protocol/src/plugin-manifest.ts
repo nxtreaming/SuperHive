@@ -216,18 +216,40 @@ export const localPluginMcpSchema = mcpServerSchema.extend({
 });
 export type LocalPluginMcp = z.infer<typeof localPluginMcpSchema>;
 
-/** 从市场安装时记录在插件目录 `.source.json` 的来源元数据，用于检查更新与展示来源 */
-export const pluginInstallSourceSchema = z.object({
-  kind: z.literal("registry"),
-  registryUrl: z.string().min(1).max(500),
-  repository: z.string().min(1).max(160),
-  branch: z.string().min(1).max(80),
-  pluginId: pluginIdSchema,
-  path: z.string().min(1).max(240),
-  version: semverSchema,
-  manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  installedAt: z.string().datetime(),
-});
+/** 从市场、GitHub 或本地导入时记录在插件目录 `.source.json` 的来源元数据 */
+export const pluginInstallSourceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("registry"),
+    registryUrl: z.string().min(1).max(500),
+    repository: z.string().min(1).max(160),
+    branch: z.string().min(1).max(80),
+    pluginId: pluginIdSchema,
+    path: z.string().min(1).max(240),
+    version: semverSchema,
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    installedAt: z.string().datetime(),
+  }),
+  z.object({
+    kind: z.literal("github"),
+    repository: z.string().min(1).max(160),
+    ref: z.string().min(1).max(120),
+    commit: z.string().regex(/^[a-f0-9]{40}$/),
+    subdir: z.string().max(240),
+    pluginId: pluginIdSchema,
+    version: semverSchema,
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    installedAt: z.string().datetime(),
+  }),
+  z.object({
+    kind: z.literal("local"),
+    origin: z.enum(["folder", "zip"]),
+    label: z.string().min(1).max(160),
+    pluginId: pluginIdSchema,
+    version: semverSchema,
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    installedAt: z.string().datetime(),
+  }),
+]);
 export type PluginInstallSource = z.infer<typeof pluginInstallSourceSchema>;
 
 export const localPluginSchema = z.object({

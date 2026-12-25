@@ -227,11 +227,17 @@ function settingsApi(plugins: LocalPlugin[]): LocalPluginsApi & {
   plugins: ReturnType<typeof vi.fn>;
   pluginMarket: ReturnType<typeof vi.fn>;
   installPlugin: ReturnType<typeof vi.fn>;
+  installPluginFromGitHub: ReturnType<typeof vi.fn>;
+  installPluginFromFolder: ReturnType<typeof vi.fn>;
+  importPluginZip: ReturnType<typeof vi.fn>;
+  openPluginsDir: ReturnType<typeof vi.fn>;
   uninstallPlugin: ReturnType<typeof vi.fn>;
 } {
   return {
+    mode: "local",
     plugins: vi.fn(async () => ({
       dir: "/data/plugins",
+      canOpenDir: true,
       mcpProviders: ["claude", "codex"] as const,
       plugins,
     })) as never,
@@ -272,6 +278,92 @@ function settingsApi(plugins: LocalPlugin[]): LocalPluginsApi & {
       },
       updated: false,
     })),
+    installPluginFromGitHub: vi.fn(async (spec: string): Promise<PluginInstallResponse> => ({
+      plugin: localPlugin({
+        id: "custom-notes",
+        name: "自定义便签",
+        version: "1.0.0",
+        state: "needs-approval",
+        source: {
+          kind: "github",
+          repository: spec,
+          ref: "HEAD",
+          commit: "a".repeat(40),
+          subdir: "",
+          pluginId: "custom-notes",
+          version: "1.0.0",
+          manifestSha256: "a".repeat(64),
+          installedAt: "2026-12-25T02:00:00.000Z",
+        },
+      }),
+      installedFrom: {
+        kind: "github",
+        repository: spec,
+        ref: "HEAD",
+        commit: "a".repeat(40),
+        subdir: "",
+        pluginId: "custom-notes",
+        version: "1.0.0",
+        manifestSha256: "a".repeat(64),
+        installedAt: "2026-12-25T02:00:00.000Z",
+      },
+      updated: false,
+    })),
+    installPluginFromFolder: vi.fn(async (): Promise<PluginInstallResponse> => ({
+      plugin: localPlugin({
+        id: "local-tool",
+        name: "本地工具",
+        version: "1.0.0",
+        state: "needs-approval",
+        source: {
+          kind: "local",
+          origin: "folder",
+          label: "local-tool",
+          pluginId: "local-tool",
+          version: "1.0.0",
+          manifestSha256: "b".repeat(64),
+          installedAt: "2026-12-25T02:00:00.000Z",
+        },
+      }),
+      installedFrom: {
+        kind: "local",
+        origin: "folder",
+        label: "local-tool",
+        pluginId: "local-tool",
+        version: "1.0.0",
+        manifestSha256: "b".repeat(64),
+        installedAt: "2026-12-25T02:00:00.000Z",
+      },
+      updated: false,
+    })),
+    importPluginZip: vi.fn(async (file: File): Promise<PluginInstallResponse> => ({
+      plugin: localPlugin({
+        id: "zip-tool",
+        name: "压缩包插件",
+        version: "1.0.0",
+        state: "needs-approval",
+        source: {
+          kind: "local",
+          origin: "zip",
+          label: file.name,
+          pluginId: "zip-tool",
+          version: "1.0.0",
+          manifestSha256: "c".repeat(64),
+          installedAt: "2026-12-25T02:00:00.000Z",
+        },
+      }),
+      installedFrom: {
+        kind: "local",
+        origin: "zip",
+        label: file.name,
+        pluginId: "zip-tool",
+        version: "1.0.0",
+        manifestSha256: "c".repeat(64),
+        installedAt: "2026-12-25T02:00:00.000Z",
+      },
+      updated: false,
+    })),
+    openPluginsDir: vi.fn(async () => ({ opened: true, dir: "/data/plugins" })),
     uninstallPlugin: vi.fn(async (id: string) => ({ uninstalled: true, id })),
   };
 }
@@ -497,6 +589,47 @@ describe("设置 · 插件", () => {
     const dialog = await screen.findByRole("alertdialog", { name: "卸载 任务看板？" });
     fireEvent.click(within(dialog).getByRole("button", { name: "卸载" }));
     await waitFor(() => expect(api.uninstallPlugin).toHaveBeenCalledWith("kanban"));
+  });
+
+  it("支持从任意 GitHub 仓库、本地文件夹、.zip 导入以及打开插件目录", async () => {
+    const api = settingsApi([]);
+    render(<PluginsSettingsPanel api={api} />);
+
+    // 打开插件目录
+    fireEvent.click(await screen.findByRole("button", { name: "打开插件目录" }));
+    await waitFor(() => expect(api.openPluginsDir).toHaveBeenCalledOnce());
+
+    // 空态快捷入口直达自定义导入面板
+    fireEvent.click(screen.getByRole("button", { name: "从 GitHub 或本地导入" }));
+    const ghInput = await screen.findByRole("textbox", { name: "GitHub 仓库地址" });
+    fireEvent.change(ghInput, { target: { value: "alice/custom-notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await waitFor(() =>
+      expect(api.installPluginFromGitHub).toHaveBeenCalledWith("alice/custom-notes"),
+    );
+    expect(await screen.findByText("已导入 自定义便签，请核对权限后批准启用。")).toBeTruthy();
+
+    // 切回插件市场 -> 展开本地导入（文件夹 + ZIP）
+    fireEvent.click(screen.getByRole("tab", { name: "插件市场" }));
+    fireEvent.click(screen.getByRole("button", { name: "导入自定义插件" }));
+    fireEvent.click(screen.getByRole("tab", { name: "从本地导入" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "本地插件文件夹路径" }), {
+      target: { value: "~/my-plugin" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "从文件夹导入" }));
+    await waitFor(() => expect(api.installPluginFromFolder).toHaveBeenCalledWith("~/my-plugin"));
+
+    // 上传 .zip
+    fireEvent.click(screen.getByRole("tab", { name: "插件市场" }));
+    fireEvent.click(screen.getByRole("button", { name: "导入自定义插件" }));
+    fireEvent.click(screen.getByRole("tab", { name: "从本地导入" }));
+    const zipFile = new File([new Uint8Array([80, 75, 5, 6])], "my-plugin.zip", {
+      type: "application/zip",
+    });
+    fireEvent.change(screen.getByLabelText("上传 .zip 插件包"), {
+      target: { files: [zipFile] },
+    });
+    await waitFor(() => expect(api.importPluginZip).toHaveBeenCalledWith(zipFile));
   });
 });
 

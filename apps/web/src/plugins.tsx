@@ -8,6 +8,7 @@ import type {
   PluginMarketItem,
   PluginMarketResponse,
   PluginMcpProvider,
+  PluginOpenDirResponse,
   PluginPermission,
   PluginSummary,
   PluginUninstallResponse,
@@ -21,6 +22,7 @@ import "./styles/plugins.css";
 import { Checkbox } from "./checkbox";
 import { Pressable } from "./pressable";
 import { Select } from "./select";
+import { Tooltip } from "./tooltip";
 import type { PluginChannel } from "./plugin-channel";
 import {
   PluginAccessEditor,
@@ -367,9 +369,11 @@ function PluginFrame({
 /* ---------------- 设置 · 插件 ---------------- */
 
 export type LocalPluginsApi = {
+  mode?: "local" | "device" | undefined;
   plugins(): Promise<{
     rooms?: PluginRoomOption[];
     dir: string;
+    canOpenDir?: boolean;
     mcpProviders: PluginMcpProvider[];
     plugins: LocalPlugin[];
   }>;
@@ -378,6 +382,13 @@ export type LocalPluginsApi = {
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
   pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
   installPlugin(pluginId: string): Promise<PluginInstallResponse>;
+  installPluginFromGitHub(
+    spec: string,
+    options?: { subdir?: string; ref?: string },
+  ): Promise<PluginInstallResponse>;
+  installPluginFromFolder(dir: string): Promise<PluginInstallResponse>;
+  importPluginZip(file: File): Promise<PluginInstallResponse>;
+  openPluginsDir(): Promise<PluginOpenDirResponse>;
   uninstallPlugin(id: string): Promise<PluginUninstallResponse>;
 };
 
@@ -398,7 +409,9 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
   const [marketLoading, setMarketLoading] = useState(false);
   const [marketError, setMarketError] = useState<string>();
   const [highlightId, setHighlightId] = useState<string>();
+  const [importOpen, setImportOpen] = useState(false);
   const marketSeq = useRef(0);
+  const isHostLocal = api.mode !== "device";
 
   const refresh = useCallback(
     () =>
@@ -452,11 +465,15 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
     [api],
   );
 
-  const openMarket = useCallback(() => {
-    setTab("market");
-    setMessage(undefined);
-    if (!market && !marketLoading) void loadMarket(false);
-  }, [loadMarket, market, marketLoading]);
+  const openMarket = useCallback(
+    (expandImport = false) => {
+      setTab("market");
+      if (expandImport) setImportOpen(true);
+      setMessage(undefined);
+      if (!market && !marketLoading) void loadMarket(false);
+    },
+    [loadMarket, market, marketLoading],
+  );
 
   const marketById = useMemo(
     () => new Map((market?.plugins ?? []).map((item) => [item.id, item])),
@@ -522,6 +539,48 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
     );
   };
 
+  const finishCustomImport = (result: PluginInstallResponse) => {
+    const name = pluginDisplayName(result.plugin);
+    setHighlightId(result.plugin.id);
+    setImportOpen(false);
+    setTab("installed");
+    return result.updated
+      ? t("已重新导入 {0}（v{1}），请核对权限后批准启用。", {
+          0: name,
+          1: result.installedFrom.version,
+        })
+      : t("已导入 {0}，请核对权限后批准启用。", { 0: name });
+  };
+
+  const handleImportGitHub = (spec: string) => {
+    run(
+      "__import_github__",
+      async () => finishCustomImport(await api.installPluginFromGitHub(spec)),
+      { refreshMarket: true },
+    );
+  };
+
+  const handleImportFolder = (dir: string) => {
+    run(
+      "__import_folder__",
+      async () => finishCustomImport(await api.installPluginFromFolder(dir)),
+      { refreshMarket: true },
+    );
+  };
+
+  const handleImportZip = (file: File) => {
+    run("__import_zip__", async () => finishCustomImport(await api.importPluginZip(file)), {
+      refreshMarket: true,
+    });
+  };
+
+  const handleOpenDir = () => {
+    run("__open_dir__", async () => {
+      await api.openPluginsDir();
+      return undefined;
+    });
+  };
+
   const handleCheckUpdates = () => {
     setMessage(undefined);
     void loadMarket(true).then((next) => {
@@ -563,7 +622,7 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                 role="tab"
                 aria-selected={tab === "market"}
                 className={tab === "market" ? "active" : ""}
-                onClick={openMarket}
+                onClick={() => openMarket(false)}
               >
                 {t("插件市场")}
                 {updateCount > 0 && (
@@ -614,7 +673,17 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
           {tab === "installed" ? (
             <>
               <p className="settings-note">
-                {t("插件目录：{0}。把插件文件夹放进去，回到这里刷新就能看到。", { 0: data.dir })}
+                {t("插件目录：{0}。把插件文件夹放进去，回到这里刷新就能看到。", { 0: data.dir })}{" "}
+                {isHostLocal && data.canOpenDir !== false && (
+                  <Button
+                    size="sm"
+                    variant="link"
+                    disabled={Boolean(acting)}
+                    onClick={handleOpenDir}
+                  >
+                    {t("打开插件目录")}
+                  </Button>
+                )}
               </p>
               {data.plugins.length === 0 && (
                 <div className="plugin-empty-box">
@@ -623,9 +692,14 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
                       "还没有插件。可以从插件市场一键安装精选插件，或把插件文件夹放进插件目录后刷新。",
                     )}
                   </p>
-                  <Button size="sm" variant="primary" onClick={openMarket}>
-                    {t("浏览插件市场")}
-                  </Button>
+                  <div className="plugin-row-actions">
+                    <Button size="sm" variant="primary" onClick={() => openMarket(false)}>
+                      {t("浏览插件市场")}
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => openMarket(true)}>
+                      {t("从 GitHub 或本地导入")}
+                    </Button>
+                  </div>
                 </div>
               )}
               {data.plugins.length > 0 && (
@@ -719,9 +793,15 @@ export function PluginsSettingsPanel({ api }: { api: LocalPluginsApi }) {
               loading={marketLoading}
               error={marketError}
               actingId={acting}
+              canImportFolder={isHostLocal}
+              importOpen={importOpen}
+              onToggleImport={() => setImportOpen((value) => !value)}
               permissionLabels={pluginPermissionText}
               onRetry={() => void loadMarket(true)}
               onInstall={handleInstall}
+              onImportGitHub={handleImportGitHub}
+              onImportFolder={handleImportFolder}
+              onImportZip={handleImportZip}
               onManage={(id) => {
                 setHighlightId(id);
                 setTab("installed");
@@ -786,6 +866,16 @@ function PluginRow({
           {plugin.builtin && <span className="plugin-badge builtin">{t("内置")}</span>}
           {!plugin.builtin && plugin.source?.kind === "registry" && (
             <span className="plugin-badge market">{t("市场")}</span>
+          )}
+          {!plugin.builtin && plugin.source?.kind === "github" && (
+            <Tooltip content={plugin.source.repository}>
+              <span className="plugin-badge github">GitHub</span>
+            </Tooltip>
+          )}
+          {!plugin.builtin && plugin.source?.kind === "local" && (
+            <Tooltip content={plugin.source.label}>
+              <span className="plugin-badge local">{t("本地导入")}</span>
+            </Tooltip>
           )}
         </span>
         <span className={`plugin-state ${plugin.state}`}>{stateText[plugin.state]}</span>
