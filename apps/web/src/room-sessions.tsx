@@ -390,7 +390,6 @@ function SessionRow({
           </span>
         )}
         {unread && <span className="room-unread" role="img" aria-label={t("未读")} />}
-        {selected && <Icon name="check" size={14} />}
       </Pressable>
       {child && panel && canManage && (
         <Button

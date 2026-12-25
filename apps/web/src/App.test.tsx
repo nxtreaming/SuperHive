@@ -2756,9 +2756,11 @@ describe("App mention autocomplete", () => {
     const room = item.closest(".room-item")!;
     const current = () => [...room.querySelectorAll('[aria-current="true"]')];
     expect(current()).toEqual([main]);
+    expect(main.querySelector("svg")).toBeNull();
     fireEvent.click(item);
     expect(room.classList.contains("active")).toBe(false);
     expect(current()).toEqual([item]);
+    expect(item.querySelector("svg")).toBeNull();
     for (const target of [
       main,
       main.closest(".session-branch")!,
@@ -2795,6 +2797,8 @@ describe("App mention autocomplete", () => {
     await user.click(trigger);
     fireEvent.click(screen.getByRole("menuitem", { name: "置顶" }));
     expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([a]);
+    expect(row("设计稿").querySelectorAll("svg")).toHaveLength(1);
+    expect(row("设计稿").querySelector("svg.room-item-pin")).not.toBeNull();
     expect(document.activeElement).toBe(trigger);
     await user.click(trigger);
     fireEvent.click(screen.getByRole("menuitem", { name: "取消置顶" }));
@@ -2978,6 +2982,7 @@ describe("App mention autocomplete", () => {
     expect(row("设计稿").textContent).not.toContain("#");
     fireEvent.click(screen.getByText("查看全部会话"));
     const dialog = screen.getByRole("dialog", { name: "general 的会话" });
+    expect(dialog.querySelector('.session-row[aria-current="true"] svg')).toBeNull();
     fireEvent.click(within(dialog).getByLabelText("子话题「设计稿」的更多操作"));
     publish([], a);
     expect(screen.queryByRole("menu")).toBeNull();
