@@ -238,6 +238,9 @@ const app = await buildApp({
           ),
           hostVersion:
             process.env.HIVE_PLUGIN_HOST_VERSION ?? (await feedbackInfo())?.version ?? "0.0.0",
+          ...(process.env.HIVE_PLUGIN_REGISTRY_URL
+            ? { registryUrl: process.env.HIVE_PLUGIN_REGISTRY_URL }
+            : {}),
         },
       }),
   ...(instanceId ? { instanceId } : {}),

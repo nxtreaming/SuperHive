@@ -25,13 +25,15 @@ export const PLUGIN_ACCEPT = PLUGIN_V2_MEDIA_TYPE + ", application/json";
 export const PLUGIN_MANIFEST_FILE = "superhive-plugin.json";
 
 /** 插件 id：反向域名或短横线小写，和目录名一致 */
-const pluginIdSchema = z
+export const pluginIdSchema = z
   .string()
   .min(3)
   .max(64)
   .regex(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/, "插件 id 只能用小写字母、数字、点和短横线");
 
-const semverSchema = z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "版本号要写成 x.y.z");
+export const semverSchema = z
+  .string()
+  .regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, "版本号要写成 x.y.z");
 
 /** 可申请的权限。不在表里的一律拒绝，不做「先放行再说」 */
 export const pluginPermissions = [
@@ -214,6 +216,20 @@ export const localPluginMcpSchema = mcpServerSchema.extend({
 });
 export type LocalPluginMcp = z.infer<typeof localPluginMcpSchema>;
 
+/** 从市场安装时记录在插件目录 `.source.json` 的来源元数据，用于检查更新与展示来源 */
+export const pluginInstallSourceSchema = z.object({
+  kind: z.literal("registry"),
+  registryUrl: z.string().min(1).max(500),
+  repository: z.string().min(1).max(160),
+  branch: z.string().min(1).max(80),
+  pluginId: pluginIdSchema,
+  path: z.string().min(1).max(240),
+  version: semverSchema,
+  manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  installedAt: z.string().datetime(),
+});
+export type PluginInstallSource = z.infer<typeof pluginInstallSourceSchema>;
+
 export const localPluginSchema = z.object({
   revision: z.string().optional(),
   apiVersion: z.number().optional(),
@@ -225,6 +241,10 @@ export const localPluginSchema = z.object({
   description: z.string().optional(),
   author: z.string().optional(),
   dir: z.string(),
+  /** 内置随包提供的插件（如 testing），不可卸载 */
+  builtin: z.boolean().optional(),
+  /** 从市场安装时的来源信息 */
+  source: pluginInstallSourceSchema.optional(),
   requested: z.array(z.enum(pluginPermissions)),
   /** 访客能不能看到 */
   guests: z.boolean().optional(),
@@ -311,6 +331,40 @@ function parseVersion(version: string): [number, number, number] | undefined {
 
 function compare(a: [number, number, number], b: [number, number, number]): number {
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+/** 比较两个语义化版本号（支持预发布标签）；无法解析时返回 undefined */
+export function compareSemver(a: string, b: string): number | undefined {
+  const parse = (value: string) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(value.trim());
+    if (!match) return undefined;
+    return {
+      core: [Number(match[1]), Number(match[2]), Number(match[3])] as [number, number, number],
+      pre: match[4] ? match[4].split(".") : undefined,
+    };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  if (!left || !right) return undefined;
+  const diff = compare(left.core, right.core);
+  if (diff !== 0) return diff > 0 ? 1 : -1;
+  if (!left.pre && !right.pre) return 0;
+  if (!left.pre) return 1;
+  if (!right.pre) return -1;
+  const max = Math.max(left.pre.length, right.pre.length);
+  for (let i = 0; i < max; i += 1) {
+    const l = left.pre[i];
+    const r = right.pre[i];
+    if (l === undefined) return -1;
+    if (r === undefined) return 1;
+    if (l === r) continue;
+    const lNum = /^\d+$/.test(l);
+    const rNum = /^\d+$/.test(r);
+    if (lNum && rNum) return Number(l) > Number(r) ? 1 : -1;
+    if (lNum !== rNum) return lNum ? -1 : 1;
+    return l > r ? 1 : -1;
+  }
+  return 0;
 }
 
 /**

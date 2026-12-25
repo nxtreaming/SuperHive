@@ -1,4 +1,8 @@
-import { registerPluginLocalRoutes, type PluginRegistry } from "./plugins.js";
+import {
+  registerPluginLocalRoutes,
+  type PluginMarketService,
+  type PluginRegistry,
+} from "./plugins.js";
 import {
   CLAUDE_COMPACT_WINDOW_DEFAULT,
   canOpenWithDefaultApp,
@@ -336,8 +340,9 @@ export type LocalRoomActions = {
   npmUpdates?: NpmUpdates;
   /** 最近的慢操作（锁、git、重查询、HTTP 请求）；只给房主 */
   slowOps?: () => SlowOperationsResponse;
-  /** 插件原型：本机房主管理插件（列出、批准、撤销） */
+  /** 插件原型：本机房主管理插件（列出、批准、撤销、市场安装与卸载） */
   plugins?: PluginRegistry;
+  pluginMarket?: PluginMarketService;
   /** 故障单、经验库、规则提议；只给房主（现场里有调用栈和仓库路径） */
   incidents?: {
     snapshot(): IncidentsResponse;
@@ -1110,9 +1115,10 @@ export function registerLocalAgentRoutes(
     );
     registerPluginLocalRoutes(app, {
       registry: rooms.plugins,
+      ...(rooms.pluginMarket ? { market: rooms.pluginMarket } : {}),
       authorizeLocal: (request, reply) => Boolean(authorize(request, reply, "owner", true)),
       audit: (action, id, detail) =>
-        app.log.info({ plugin: id, action, detail }, "plugin grant changed"),
+        app.log.info({ plugin: id, action, detail }, "plugin local action"),
     });
   }
 

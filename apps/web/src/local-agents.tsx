@@ -15,7 +15,10 @@ import type {
   IncidentSettings,
   IncidentsResponse,
   LocalPlugin,
+  PluginInstallResponse,
+  PluginMarketResponse,
   PluginMcpProvider,
+  PluginUninstallResponse,
   KeepAwakeSettings,
   KeepAwakeState,
   NetworkProxySettings,
@@ -373,6 +376,9 @@ export type LocalAgentsState = {
   grantPlugin(id: string, approval?: PluginApproval): Promise<LocalPlugin>;
   revokePlugin(id: string): Promise<void>;
   setPluginMcp(id: string, name: string, providers: PluginMcpProvider[]): Promise<LocalPlugin>;
+  pluginMarket(refresh?: boolean): Promise<PluginMarketResponse>;
+  installPlugin(pluginId: string): Promise<PluginInstallResponse>;
+  uninstallPlugin(id: string): Promise<PluginUninstallResponse>;
   /** 本机：故障单、经验库、规则提议与派修设置 */
   incidents(): Promise<IncidentsResponse>;
   updateIncidentSettings(patch: UpdateIncidentSettingsRequest): Promise<IncidentSettings>;
@@ -1413,6 +1419,37 @@ export function useLocalAgents(
     },
     [request],
   );
+  const pluginMarket = useCallback(
+    async (refresh = false) => {
+      const response = await request(
+        `/api/local/plugins/market${refresh ? "?refresh=1" : ""}`,
+        {},
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginMarketResponse;
+    },
+    [request],
+  );
+  const installPlugin = useCallback(
+    async (pluginId: string) => {
+      const response = await request(
+        "/api/local/plugins/install",
+        { method: "POST", body: JSON.stringify({ source: "registry", pluginId }) },
+        { Accept: PLUGIN_ACCEPT },
+      );
+      return (await response.json()) as PluginInstallResponse;
+    },
+    [request],
+  );
+  const uninstallPlugin = useCallback(
+    async (id: string) => {
+      const response = await request(`/api/local/plugins/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      return (await response.json()) as PluginUninstallResponse;
+    },
+    [request],
+  );
 
   /* ---------- 带到别人房间的 Agent ---------- */
 
@@ -2072,6 +2109,9 @@ export function useLocalAgents(
     grantPlugin,
     revokePlugin,
     setPluginMcp,
+    pluginMarket,
+    installPlugin,
+    uninstallPlugin,
     createRemoteJoin,
     remoteJoinAction,
     removeRemoteJoin,

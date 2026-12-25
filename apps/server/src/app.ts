@@ -185,7 +185,8 @@ import {
   PluginRecords,
   type PluginActor,
 } from "./plugin-records.js";
-import { PluginRegistry, registerPluginRoomRoutes } from "./plugins.js";
+import { PluginRegistry, registerPluginRoomRoutes, type PluginMarketService } from "./plugins.js";
+import { PluginMarket } from "./plugin-market.js";
 import { readOnlyGit, resolveInside } from "./workspace-files.js";
 import {
   LocalAgentSupervisor,
@@ -591,7 +592,9 @@ export type BuildAppOptions = {
    */
   sandbox?: boolean;
   /** 插件原型：插件目录（docs/research/plugin-system.md）；省略即不开放插件 */
-  plugins?: { dir: string; hostVersion: string };
+  plugins?: { dir: string; hostVersion: string; registryUrl?: string };
+  /** 插件市场服务；测试可注入替身，沙箱模式默认关闭 */
+  pluginMarket?: PluginMarketService;
   /**
    * 匿名使用统计：数据目录（~/.superhive/telemetry）等。省略即不记（测试默认关闭，免得读写真实的目录），
    * 由 index.ts 注入；版本、运行方式、心跳统计由这里补上
@@ -1929,6 +1932,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       });
     return { url: plan.url, noProxy: plan.noProxy };
   };
+  const pluginMarket: PluginMarketService | undefined =
+    options.pluginMarket ??
+    (pluginRegistry && !sandbox
+      ? new PluginMarket({
+          registry: pluginRegistry,
+          fetchImpl: proxiedFetch(serverProxy),
+          ...(options.plugins?.registryUrl ? { registryUrl: options.plugins.registryUrl } : {}),
+        })
+      : undefined);
 
   /* ---------- models.dev 模型资料库：只作兜底（CLI 实际返回的优先） ---------- */
   const modelCatalog =
@@ -3028,6 +3040,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     ...(options.npmUpdates && !sandbox ? { npmUpdates: options.npmUpdates } : {}),
     slowOps: () => slowOps.list(),
     ...(pluginRegistry ? { plugins: pluginRegistry } : {}),
+    ...(pluginMarket ? { pluginMarket } : {}),
     incidents: {
       snapshot: () => incidentDesk.snapshot(),
       updateSettings: (patch) => incidentDesk.updateSettings(patch),

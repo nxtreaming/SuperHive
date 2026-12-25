@@ -2,7 +2,12 @@
 import { PluginAccessEditor } from "./plugin-access";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { LocalPlugin, PluginSummary } from "@superhive/protocol";
+import type {
+  LocalPlugin,
+  PluginInstallResponse,
+  PluginMarketResponse,
+  PluginSummary,
+} from "@superhive/protocol";
 import {
   PluginSidePanel,
   PluginsSettingsPanel,
@@ -142,8 +147,87 @@ function localPlugin(patch: Partial<LocalPlugin> = {}): LocalPlugin {
   };
 }
 
+function sampleMarket(patch: Partial<PluginMarketResponse> = {}): PluginMarketResponse {
+  return {
+    registryUrl:
+      "https://raw.githubusercontent.com/wangrongding/SuperHive-Plugins/main/registry.json",
+    repository: "wangrongding/SuperHive-Plugins",
+    defaultBranch: "main",
+    fetchedAt: "2026-12-25T02:00:00.000Z",
+    cached: false,
+    hostVersion: "0.9.12",
+    categories: [
+      { id: "workflow", name: "协作流程", nameEn: "Workflow" },
+      { id: "knowledge", name: "知识与资料", nameEn: "Knowledge" },
+    ],
+    plugins: [
+      {
+        id: "kanban",
+        apiVersion: 2,
+        name: "任务看板",
+        nameEn: "Task Board",
+        version: "1.0.0",
+        description: "共享任务看板",
+        descriptionEn: "Shared task board",
+        author: "SuperHive",
+        homepage: "https://github.com/wangrongding/SuperHive-Plugins/tree/main/plugins/kanban",
+        engines: { superhive: ">=0.9.10" },
+        permissions: ["members:read", "records:read", "records:write"],
+        guests: true,
+        category: "workflow",
+        tags: ["kanban", "tasks"],
+        featured: true,
+        official: true,
+        path: "plugins/kanban",
+        contributes: {
+          panels: [{ id: "board", title: "看板", titleEn: "Board", placement: "side-tab" }],
+          commands: [{ name: "task", description: "新建任务" }],
+          resources: ["tasks"],
+          mcpServers: [],
+        },
+        totalBytes: 24_394,
+        fileCount: 5,
+        status: "not-installed",
+        compatible: true,
+      },
+      {
+        id: "bookmarks",
+        apiVersion: 2,
+        name: "房间书签",
+        nameEn: "Room Bookmarks",
+        version: "1.0.0",
+        description: "收藏链接与代码片段",
+        descriptionEn: "Save links and snippets",
+        author: "SuperHive",
+        engines: { superhive: ">=0.9.10" },
+        permissions: ["composer:write", "records:read"],
+        guests: true,
+        category: "knowledge",
+        tags: ["bookmarks"],
+        featured: true,
+        official: true,
+        path: "plugins/bookmarks",
+        contributes: {
+          panels: [{ id: "list", title: "书签", titleEn: "Bookmarks", placement: "side-tab" }],
+          commands: [{ name: "save", description: "保存书签" }],
+          resources: ["items"],
+          mcpServers: [],
+        },
+        totalBytes: 22_542,
+        fileCount: 5,
+        status: "not-installed",
+        compatible: true,
+      },
+    ],
+    ...patch,
+  };
+}
+
 function settingsApi(plugins: LocalPlugin[]): LocalPluginsApi & {
   plugins: ReturnType<typeof vi.fn>;
+  pluginMarket: ReturnType<typeof vi.fn>;
+  installPlugin: ReturnType<typeof vi.fn>;
+  uninstallPlugin: ReturnType<typeof vi.fn>;
 } {
   return {
     plugins: vi.fn(async () => ({
@@ -154,6 +238,41 @@ function settingsApi(plugins: LocalPlugin[]): LocalPluginsApi & {
     grantPlugin: vi.fn(async () => plugins[0]!),
     revokePlugin: vi.fn(async () => undefined),
     setPluginMcp: vi.fn(async () => plugins[0]!),
+    pluginMarket: vi.fn(async () => sampleMarket()),
+    installPlugin: vi.fn(async (pluginId: string): Promise<PluginInstallResponse> => ({
+      plugin: localPlugin({
+        id: pluginId,
+        name: pluginId === "kanban" ? "任务看板" : pluginId,
+        version: "1.0.0",
+        state: "needs-approval",
+        source: {
+          kind: "registry",
+          registryUrl:
+            "https://raw.githubusercontent.com/wangrongding/SuperHive-Plugins/main/registry.json",
+          repository: "wangrongding/SuperHive-Plugins",
+          branch: "main",
+          pluginId,
+          path: `plugins/${pluginId}`,
+          version: "1.0.0",
+          manifestSha256: "a".repeat(64),
+          installedAt: "2026-12-25T02:00:00.000Z",
+        },
+      }),
+      installedFrom: {
+        kind: "registry",
+        registryUrl:
+          "https://raw.githubusercontent.com/wangrongding/SuperHive-Plugins/main/registry.json",
+        repository: "wangrongding/SuperHive-Plugins",
+        branch: "main",
+        pluginId,
+        path: `plugins/${pluginId}`,
+        version: "1.0.0",
+        manifestSha256: "a".repeat(64),
+        installedAt: "2026-12-25T02:00:00.000Z",
+      },
+      updated: false,
+    })),
+    uninstallPlugin: vi.fn(async (id: string) => ({ uninstalled: true, id })),
   };
 }
 
@@ -272,6 +391,112 @@ describe("设置 · 插件", () => {
     api.plugins.mockRejectedValue(Object.assign(new Error("x"), { status: 404 }));
     render(<PluginsSettingsPanel api={api} />);
     expect(await screen.findByText(/没有开放插件/)).toBeTruthy();
+  });
+
+  it("插件市场支持分类与关键词筛选，一键安装后自动切回「已安装」并高亮待审批", async () => {
+    let installed: LocalPlugin[] = [];
+    const api = settingsApi([]);
+    api.plugins.mockImplementation(async () => ({
+      dir: "/data/plugins",
+      mcpProviders: ["claude"],
+      plugins: installed,
+      rooms: [{ id: "general", name: "general", createdAt: "2026-01-01T00:00:00.000Z" }],
+    }));
+    api.installPlugin.mockImplementation(async (pluginId: string) => {
+      const next = localPlugin({
+        id: pluginId,
+        apiVersion: 2,
+        revision: "rev-kanban",
+        name: "任务看板",
+        version: "1.0.0",
+        mcpServers: [],
+        state: "needs-approval",
+        source: {
+          kind: "registry",
+          registryUrl:
+            "https://raw.githubusercontent.com/wangrongding/SuperHive-Plugins/main/registry.json",
+          repository: "wangrongding/SuperHive-Plugins",
+          branch: "main",
+          pluginId,
+          path: "plugins/kanban",
+          version: "1.0.0",
+          manifestSha256: "b".repeat(64),
+          installedAt: "2026-12-25T02:00:00.000Z",
+        },
+      });
+      installed = [next];
+      return { plugin: next, installedFrom: next.source!, updated: false };
+    });
+
+    render(<PluginsSettingsPanel api={api} />);
+    // 空列表引导直接打开市场
+    fireEvent.click(await screen.findByRole("button", { name: "浏览插件市场" }));
+    expect(await screen.findByText("任务看板")).toBeTruthy();
+    expect(screen.getByText("房间书签")).toBeTruthy();
+
+    // 分类筛选
+    fireEvent.click(screen.getByRole("button", { name: "知识与资料" }));
+    expect(screen.queryByText("任务看板")).toBeNull();
+    expect(screen.getByText("房间书签")).toBeTruthy();
+
+    // 切回全部并搜索
+    fireEvent.click(screen.getByRole("button", { name: "全部" }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索插件" }), {
+      target: { value: "kanban" },
+    });
+    expect(screen.getByText("任务看板")).toBeTruthy();
+    expect(screen.queryByText("房间书签")).toBeNull();
+
+    // 一键安装 -> 切回「已安装」并高亮显示审批引导
+    fireEvent.click(screen.getByRole("button", { name: "安装" }));
+    await waitFor(() => expect(api.installPlugin).toHaveBeenCalledWith("kanban"));
+    expect(
+      await screen.findByText("已下载到本机插件目录，请核对下方权限后批准启用。"),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "批准并启用" })).toBeTruthy();
+  });
+
+  it("检查更新后展示更新条并支持更新；卸载需确认且内置插件不显示卸载按钮", async () => {
+    const builtin = localPlugin({ id: "testing", name: "内置测试", builtin: true, mcpServers: [] });
+    const kanban = localPlugin({
+      id: "kanban",
+      name: "任务看板",
+      version: "1.0.0",
+      state: "enabled",
+      mcpServers: [],
+      grant: { permissions: ["members:read"], version: "1.0.0", grantedAt: "x" },
+    });
+    const api = settingsApi([builtin, kanban]);
+    api.pluginMarket.mockResolvedValue(
+      sampleMarket({
+        plugins: [
+          {
+            ...sampleMarket().plugins[0]!,
+            version: "1.1.0",
+            status: "update-available",
+            installedVersion: "1.0.0",
+          },
+        ],
+      }),
+    );
+
+    render(<PluginsSettingsPanel api={api} />);
+    await screen.findByText("任务看板");
+
+    // 只有非内置插件显示卸载按钮（共 1 个）
+    const uninstallButtons = screen.getAllByRole("button", { name: "卸载" });
+    expect(uninstallButtons).toHaveLength(1);
+
+    // 检查更新
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByText("发现 1 个可更新插件。")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "更新到 v1.1.0" })).toBeTruthy();
+
+    // 卸载需二次确认
+    fireEvent.click(uninstallButtons[0]!);
+    const dialog = await screen.findByRole("alertdialog", { name: "卸载 任务看板？" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "卸载" }));
+    await waitFor(() => expect(api.uninstallPlugin).toHaveBeenCalledWith("kanban"));
   });
 });
 

@@ -1,8 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   createReadStream,
+  lstatSync,
   mkdirSync,
   renameSync,
+  rmSync,
+  unlinkSync,
   writeFileSync,
   existsSync,
   readdirSync,
@@ -14,10 +17,18 @@ import {
 import path from "node:path";
 import {
   PLUGIN_MANIFEST_FILE,
+  PLUGIN_RESERVED_IDS,
+  PLUGIN_SOURCE_FILE,
   PLUGIN_V2_MEDIA_TYPE,
   pluginGrantSchema,
+  pluginIdSchema,
+  pluginInstallRequestSchema,
+  pluginInstallSourceSchema,
   pluginRoomsSchema,
   type PluginGroup,
+  type PluginInstallResponse,
+  type PluginInstallSource,
+  type PluginMarketResponse,
   type PluginOperation,
   type RoomSummary,
   pluginManifestSchema,
@@ -83,8 +94,27 @@ const ASSET_TYPES: Record<string, string> = {
 };
 
 type Loaded =
-  | { id: string; dir: string; manifest: PluginManifest; problem?: undefined }
-  | { id: string; dir: string; manifest?: undefined; problem: string };
+  | {
+      id: string;
+      dir: string;
+      builtin?: boolean;
+      source?: PluginInstallSource;
+      manifest: PluginManifest;
+      problem?: undefined;
+    }
+  | {
+      id: string;
+      dir: string;
+      builtin?: boolean;
+      source?: PluginInstallSource;
+      manifest?: undefined;
+      problem: string;
+    };
+
+export type PluginMarketService = {
+  list(options?: { refresh?: boolean }): Promise<PluginMarketResponse>;
+  install(pluginId: string): Promise<PluginInstallResponse>;
+};
 
 /**
  * 把插件的 MCP 写进本机 Agent 运行时的全局配置（Server 里由 RuntimeConfigStore 实现）。
@@ -107,9 +137,16 @@ export class PluginError extends Error {
       | "PLUGIN_NOT_FOUND"
       | "PLUGIN_INVALID"
       | "PLUGIN_NOT_APPROVED"
+      | "PLUGIN_BUILTIN"
       | "PLUGIN_MCP_NOT_FOUND"
       | "PLUGIN_MCP_UNAVAILABLE"
-      | "PLUGIN_MCP_WRITE_FAILED",
+      | "PLUGIN_MCP_WRITE_FAILED"
+      | "PLUGIN_MARKET_DISABLED"
+      | "PLUGIN_MARKET_UNAVAILABLE"
+      | "PLUGIN_MARKET_NOT_FOUND"
+      | "PLUGIN_MARKET_INTEGRITY_FAILED"
+      | "PLUGIN_MARKET_INCOMPATIBLE"
+      | "PLUGIN_MARKET_BUSY",
     message: string,
   ) {
     super(message);
@@ -147,7 +184,7 @@ export function resolvePluginMcpCommand(
 
 export class PluginRegistry {
   readonly dir: string;
-  private readonly hostVersion: string;
+  readonly hostVersion: string;
   /** 批准记录的缓存：文件的修改时间和大小没变就不重读；房主手动删改 .grants.json 也随即生效 */
   private grantsCache: { stamp: string; value: Record<string, PluginGrant> } | undefined;
   private readonly onChange: (() => void) | undefined;
@@ -182,6 +219,27 @@ export class PluginRegistry {
 
   get canWriteMcp(): boolean {
     return !!this.mcpWriter && this.mcpWriter.canInstall !== false;
+  }
+
+  /** 插件目录内容变化（安装/更新/卸载）后触发，通知网页刷新 */
+  notifyChanged(): void {
+    this.onChange?.();
+  }
+
+  isBuiltin(id: string): boolean {
+    if ((PLUGIN_RESERVED_IDS as readonly string[]).includes(id)) return true;
+    return this.scan().some((item) => item.id === id && item.builtin === true);
+  }
+
+  private readSource(dir: string): PluginInstallSource | undefined {
+    try {
+      const parsed = pluginInstallSourceSchema.safeParse(
+        JSON.parse(readFileSync(path.join(dir, PLUGIN_SOURCE_FILE), "utf8")),
+      );
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private grantsStamp(): string {
@@ -222,22 +280,30 @@ export class PluginRegistry {
   /** 每次现扫目录：插件不多，装上、删掉、改清单都不用重启 */
   private scan(): Loaded[] {
     const result: Loaded[] = [];
-    const entries = existsSync(this.dir)
+    const entries: Array<{ name: string; dir: string; builtin?: boolean }> = existsSync(this.dir)
       ? readdirSync(this.dir, { withFileTypes: true })
           .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
           .map((entry) => ({ name: entry.name, dir: path.join(this.dir, entry.name) }))
       : [];
     if (this.builtinDir && !entries.some((item) => item.name === "testing")) {
       const dir = path.join(this.builtinDir, "testing");
-      if (existsSync(path.join(dir, PLUGIN_MANIFEST_FILE))) entries.push({ name: "testing", dir });
+      if (existsSync(path.join(dir, PLUGIN_MANIFEST_FILE)))
+        entries.push({ name: "testing", dir, builtin: true });
     }
     for (const entry of entries) {
-      const { dir } = entry;
+      const { dir, builtin } = entry;
+      const source = builtin ? undefined : this.readSource(dir);
       let raw: unknown;
       try {
         raw = JSON.parse(readFileSync(path.join(dir, PLUGIN_MANIFEST_FILE), "utf8"));
       } catch {
-        result.push({ id: entry.name, dir, problem: `缺少或无法解析 ${PLUGIN_MANIFEST_FILE}` });
+        result.push({
+          id: entry.name,
+          dir,
+          ...(builtin ? { builtin } : {}),
+          ...(source ? { source } : {}),
+          problem: `缺少或无法解析 ${PLUGIN_MANIFEST_FILE}`,
+        });
         continue;
       }
       const parsed = pluginManifestSchema.safeParse(raw);
@@ -246,23 +312,39 @@ export class PluginRegistry {
         result.push({
           id: entry.name,
           dir,
+          ...(builtin ? { builtin } : {}),
+          ...(source ? { source } : {}),
           problem: `清单不合法：${issue?.path.join(".") || "(根)"} ${issue?.message ?? ""}`.trim(),
         });
         continue;
       }
       if (parsed.data.id !== entry.name) {
-        result.push({ id: entry.name, dir, problem: `清单 id ${parsed.data.id} 和目录名不一致` });
+        result.push({
+          id: entry.name,
+          dir,
+          ...(builtin ? { builtin } : {}),
+          ...(source ? { source } : {}),
+          problem: `清单 id ${parsed.data.id} 和目录名不一致`,
+        });
         continue;
       }
       if (!satisfiesEngine(this.hostVersion, parsed.data.engines.superhive)) {
         result.push({
           id: entry.name,
           dir,
+          ...(builtin ? { builtin } : {}),
+          ...(source ? { source } : {}),
           problem: `要求 SuperHive ${parsed.data.engines.superhive}，当前是 ${this.hostVersion}`,
         });
         continue;
       }
-      result.push({ id: entry.name, dir, manifest: parsed.data });
+      result.push({
+        id: entry.name,
+        dir,
+        ...(builtin ? { builtin } : {}),
+        ...(source ? { source } : {}),
+        manifest: parsed.data,
+      });
     }
     return result.sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -273,6 +355,8 @@ export class PluginRegistry {
       return {
         id: item.id,
         dir: item.dir,
+        ...(item.builtin ? { builtin: true } : {}),
+        ...(item.source ? { source: item.source } : {}),
         requested: [],
         mcpServers: [],
         ...(grant ? { grant } : {}),
@@ -311,6 +395,8 @@ export class PluginRegistry {
       description: manifest.description,
       ...(manifest.author ? { author: manifest.author } : {}),
       dir: item.dir,
+      ...(item.builtin ? { builtin: true } : {}),
+      ...(item.source ? { source: item.source } : {}),
       requested: manifest.permissions,
       apiVersion: manifest.apiVersion,
       revision: revision(manifest),
@@ -452,6 +538,30 @@ export class PluginRegistry {
     return true;
   }
 
+  /** 卸载：先撤销授权和本机 MCP 配置，再安全删除插件目录（保留数据库历史记录） */
+  async uninstall(id: string): Promise<boolean> {
+    if (!pluginIdSchema.safeParse(id).success)
+      throw new PluginError("PLUGIN_INVALID", "插件 id 不合法");
+    if ((PLUGIN_RESERVED_IDS as readonly string[]).includes(id))
+      throw new PluginError("PLUGIN_BUILTIN", "内置插件不能卸载");
+    const root = path.resolve(this.dir);
+    const target = path.resolve(root, id);
+    if (path.dirname(target) !== root) throw new PluginError("PLUGIN_INVALID", "插件路径不合法");
+    let stat;
+    try {
+      stat = lstatSync(target);
+    } catch {
+      if (this.scan().some((item) => item.id === id && item.builtin))
+        throw new PluginError("PLUGIN_BUILTIN", "内置插件不能卸载");
+      throw new PluginError("PLUGIN_NOT_FOUND", `找不到插件 ${id}`);
+    }
+    const revoked = await this.revoke(id);
+    if (stat.isSymbolicLink()) unlinkSync(target);
+    else rmSync(target, { recursive: true, force: true });
+    if (!revoked) this.onChange?.();
+    return true;
+  }
+
   private removeEntry(provider: PluginMcpProvider, entry: string) {
     try {
       this.mcpWriter?.remove(provider, entry);
@@ -564,24 +674,36 @@ const PLUGIN_ERROR_STATUS: Record<PluginError["code"], number> = {
   PLUGIN_MCP_NOT_FOUND: 404,
   PLUGIN_INVALID: 409,
   PLUGIN_NOT_APPROVED: 409,
+  PLUGIN_BUILTIN: 409,
   PLUGIN_MCP_UNAVAILABLE: 409,
   PLUGIN_MCP_WRITE_FAILED: 500,
+  PLUGIN_MARKET_DISABLED: 404,
+  PLUGIN_MARKET_UNAVAILABLE: 502,
+  PLUGIN_MARKET_NOT_FOUND: 404,
+  PLUGIN_MARKET_INTEGRITY_FAILED: 422,
+  PLUGIN_MARKET_INCOMPATIBLE: 409,
+  PLUGIN_MARKET_BUSY: 409,
 };
 
 const setMcpBodySchema = z.object({
   providers: z.array(z.enum(pluginMcpProviders)).max(pluginMcpProviders.length),
 });
 
-/** 本机房主管理插件：列出、批准、撤销、逐个确认 MCP */
+/** 本机房主管理插件：列出、批准、撤销、逐个确认 MCP、插件市场安装/更新与卸载 */
 export function registerPluginLocalRoutes(
   app: FastifyInstance,
   options: {
     registry: PluginRegistry;
+    market?: PluginMarketService;
     authorizeLocal: (request: FastifyRequest, reply: FastifyReply) => boolean;
-    audit?: (action: "grant" | "revoke" | "mcp", id: string, detail: string[]) => void;
+    audit?: (
+      action: "grant" | "revoke" | "mcp" | "install" | "update" | "uninstall",
+      id: string,
+      detail: string[],
+    ) => void;
   },
 ): void {
-  const { registry, authorizeLocal } = options;
+  const { registry, market, authorizeLocal } = options;
   const fail = (reply: FastifyReply, error: unknown) => {
     if (error instanceof PluginError)
       return reply
@@ -597,6 +719,53 @@ export function registerPluginLocalRoutes(
       plugins: forClient(request, registry.list()),
       rooms: registry.rooms().map(({ id, name, createdAt }) => ({ id, name, createdAt })),
     });
+  });
+  app.get<{ Querystring: { refresh?: string } }>(
+    "/api/local/plugins/market",
+    async (request, reply) => {
+      if (!authorizeLocal(request, reply)) return reply;
+      if (!market)
+        return reply
+          .code(404)
+          .send({ code: "PLUGIN_MARKET_DISABLED", message: "这台 Server 未启用插件市场。" });
+      const refresh = request.query.refresh === "1" || request.query.refresh === "true";
+      try {
+        const result = await market.list({ refresh });
+        return reply.header("Cache-Control", "no-store").send(result);
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+  app.post("/api/local/plugins/install", async (request, reply) => {
+    if (!authorizeLocal(request, reply)) return reply;
+    if (!market)
+      return reply
+        .code(404)
+        .send({ code: "PLUGIN_MARKET_DISABLED", message: "这台 Server 未启用插件市场。" });
+    const body = pluginInstallRequestSchema.safeParse(request.body);
+    if (!body.success)
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "安装参数不合法。" });
+    try {
+      const result = await market.install(body.data.pluginId);
+      options.audit?.(result.updated ? "update" : "install", result.plugin.id, [
+        result.installedFrom.repository,
+        result.installedFrom.version,
+      ]);
+      return result;
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+  app.delete<{ Params: { id: string } }>("/api/local/plugins/:id", async (request, reply) => {
+    if (!authorizeLocal(request, reply)) return reply;
+    try {
+      await registry.uninstall(request.params.id);
+      options.audit?.("uninstall", request.params.id, []);
+      return { uninstalled: true, id: request.params.id };
+    } catch (error) {
+      return fail(reply, error);
+    }
   });
   app.post<{ Params: { id: string } }>("/api/local/plugins/:id/grant", async (request, reply) => {
     if (!authorizeLocal(request, reply)) return reply;

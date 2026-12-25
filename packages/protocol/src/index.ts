@@ -4199,6 +4199,7 @@ export * from "./guest-rooms.js";
 export * from "./remote-rooms.js";
 export * from "./agent-tunnel.js";
 export * from "./plugin-manifest.js";
+export * from "./plugin-market.js";
 export * from "./skill-market.js";
 export * from "./telemetry.js";
 export * from "./mcp-signin.js";
