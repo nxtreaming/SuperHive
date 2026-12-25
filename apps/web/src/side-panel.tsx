@@ -55,6 +55,7 @@ export function SidePanel({
   agentDialogOpen,
   agentSettingsButton,
   agentTaskSummary,
+  isAgentBusy,
   appendMention,
   authToken,
   base,
@@ -117,10 +118,15 @@ export function SidePanel({
   agentDialogOpen: boolean;
   agentSettingsButton: (participant: Participant) => ReactNode;
   /**
-   * Agent 手上在办的事：有的话点成员行跳过去，而不是 @ 它。attention 是停下在等人处理的那类（「等你回答」等），
+   * Agent 手上在当前会话在办的事：有的话点成员行跳过去，而不是 @ 它。attention 是停下在等人处理的那类（「等你回答」等），
    * 会先跳到那里；runningSince 是正在执行的那一轮的开始时间，名字旁显示已经跑了多久
    */
   agentTaskSummary: (name: string) => AgentTaskSummary | undefined;
+  /**
+   * 没有当前会话调用记录时，是否把房间级 participant.status === "busy" 兜底视为当前会话忙（默认跟随 participant.status === "busy"）。
+   * 按当前子会话隔离时，只在主对话且其它子会话无活跃任务时回退，避免其它子会话的忙碌把当前会话成员标蓝点或置顶。
+   */
+  isAgentBusy?: ((participant: Participant) => boolean) | undefined;
   appendMention: (usernameToMention: string) => void;
   authToken: string | undefined;
   base: string;
@@ -221,8 +227,12 @@ export function SidePanel({
     .map((participant) => {
       const task =
         participant.type === "agent" ? agentTaskSummary(participant.username) : undefined;
-      const rank = task?.attention ? 0 : task || participant.status === "busy" ? 1 : 2;
-      return { participant, task, rank };
+      const busyFallback =
+        participant.type === "agent" &&
+        !task &&
+        (isAgentBusy ? isAgentBusy(participant) : participant.status === "busy");
+      const rank = task?.attention ? 0 : task || busyFallback ? 1 : 2;
+      return { participant, task, busyFallback, rank };
     })
     .sort((a, b) => a.rank - b.rank);
   const activeCount = rows.filter(({ rank }) => rank < 2).length;
@@ -446,7 +456,7 @@ export function SidePanel({
                 id="side-panel-members"
                 aria-labelledby="side-tab-members"
               >
-                {rows.map(({ participant, task, rank }, index) => {
+                {rows.map(({ participant, task, busyFallback, rank }, index) => {
                   const active = rank < 2;
                   const model =
                     participant.type === "agent" && !participant.access
@@ -527,9 +537,7 @@ export function SidePanel({
                                   hint={memberWorkspaceCwdHint(participant)}
                                 />
                                 {isLeadAgent(participant) && <LeadMark />}
-                                {(participant.status === "busy" || task?.runningSince) && (
-                                  <MemberBusyDot />
-                                )}
+                                {(busyFallback || task?.runningSince) && <MemberBusyDot />}
                                 {task?.runningSince && <MemberElapsed since={task.runningSince} />}
                                 <span className="member-badges">
                                   <OutdatedBadge participant={participant} />
@@ -849,14 +857,8 @@ function joinDots(items: Array<ReactNode | undefined>): ReactNode {
 
 /** 访客看到的待答状态可能带姓名。先排完整状态，若放不下或被截断的摘要不足 80px，改用短标签。 */
 function MemberWork({ task }: { task: AgentTaskSummary | undefined }) {
-  const { attention, shortAttention, status, preview, concurrentCount, sessionTitle } = task ?? {};
-  const labelText =
-    attention ??
-    (concurrentCount && concurrentCount > 1
-      ? t("{0} 会话并行", { 0: concurrentCount })
-      : sessionTitle
-        ? `${status ?? t("正在处理")} · ${sessionTitle}`
-        : (status ?? t("正在处理")));
+  const { attention, shortAttention, status, preview } = task ?? {};
+  const labelText = attention ?? status ?? t("正在处理");
   const ref = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const row = ref.current;
@@ -917,10 +919,7 @@ function MemberBrief({
       </span>
     );
   if (active) {
-    const status =
-      task?.concurrentCount && task.concurrentCount > 1
-        ? t("{0} 会话并行", { 0: task.concurrentCount })
-        : (task?.sessionTitle ?? task?.status ?? t("处理中"));
+    const status = task?.status ?? t("处理中");
     return task?.runningSince ? (
       <span className="member-brief optional">
         <span>{status}</span>
@@ -984,7 +983,7 @@ function memberPersonaLabel(participant: Participant): ReactNode {
   );
 }
 
-/** 成员列表里这个 Agent 在当前房间手上的事（别的房间同名 Agent 的不算） */
+/** 成员列表里这个 Agent 在当前房间当前会话手上的事（别的房间或别的子会话的不算） */
 export type AgentTaskSummary = {
   count: number;
   seq: number | undefined;
@@ -996,22 +995,9 @@ export type AgentTaskSummary = {
   shortAttention?: string | undefined;
   /** 正在执行的那一轮从什么时候开始 */
   runningSince?: string | undefined;
-  /** 首要任务不在当前查看的会话时，标出它所在的会话名（「主对话」或子会话标题） */
-  sessionTitle?: string | undefined;
-  /** 同时在多个房间会话中并行执行的数量（大于 1 时显示「N 会话并行」） */
-  concurrentCount?: number | undefined;
-  /** 并行执行的各个会话名称，展示在悬停提示里 */
-  sessionTitles?: string[] | undefined;
 };
 
-function memberTaskHint({
-  count,
-  seq,
-  attention,
-  sessionTitle,
-  concurrentCount,
-  sessionTitles,
-}: AgentTaskSummary) {
+function memberTaskHint({ count, seq, attention }: AgentTaskSummary) {
   const where = seq !== undefined ? `#${seq}` : "";
   const doing = attention
     ? where
@@ -1020,20 +1006,6 @@ function memberTaskHint({
     : where
       ? t("正在处理 {0}", { 0: where })
       : t("正在处理任务");
-  if (concurrentCount && concurrentCount > 1) {
-    const summary = sessionTitles?.length
-      ? sessionTitles.join(" / ")
-      : t("在 {0} 个会话并行处理中", { 0: concurrentCount });
-    return t("{0}（{1}）· 点击跳过去", {
-      0: count > 1 ? t("{0} 等 {1} 条", { 0: doing, 1: count }) : doing,
-      1: summary,
-    });
-  }
-  if (sessionTitle) {
-    return count > 1
-      ? t("在「{0}」{1} 等 {2} 条 · 点击跳过去", { 0: sessionTitle, 1: doing, 2: count })
-      : t("在「{0}」{1} · 点击跳过去", { 0: sessionTitle, 1: doing });
-  }
   return count > 1
     ? t("{0} 等 {1} 条 · 点击跳过去", { 0: doing, 1: count })
     : t("{0} · 点击跳过去", { 0: doing });

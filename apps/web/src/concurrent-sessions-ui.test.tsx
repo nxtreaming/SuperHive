@@ -22,8 +22,12 @@ const agent = (name: string): Participant =>
     lastSeenAt: "2026-12-24T00:00:00.000Z",
   }) as Participant;
 
-function renderSidePanel(summaries: Record<string, AgentTaskSummary | undefined>) {
+function renderSidePanel(
+  summaries: Record<string, AgentTaskSummary | undefined>,
+  options?: { isAgentBusy?: (participant: Participant) => boolean },
+) {
   const openAgentTask = vi.fn();
+  const openAgentLatestMessage = vi.fn();
   const participants = Object.keys(summaries).map(agent);
   render(
     <SidePanel
@@ -33,6 +37,7 @@ function renderSidePanel(summaries: Record<string, AgentTaskSummary | undefined>
       agentDialogOpen={false}
       agentSettingsButton={() => null}
       agentTaskSummary={(name) => summaries[name]}
+      isAgentBusy={options?.isAgentBusy}
       appendMention={vi.fn()}
       authToken="tok"
       base="http://127.0.0.1:8787"
@@ -65,7 +70,7 @@ function renderSidePanel(summaries: Record<string, AgentTaskSummary | undefined>
       openAgentDialog={vi.fn()}
       openAgentTask={openAgentTask}
       latestAgentMessageSeq={() => undefined}
-      openAgentLatestMessage={vi.fn()}
+      openAgentLatestMessage={openAgentLatestMessage}
       openMemberMenu={vi.fn()}
       panelWidths={{ rooms: 260, members: 280, preview: 360 }}
       previewDocked={false}
@@ -85,73 +90,78 @@ function renderSidePanel(summaries: Record<string, AgentTaskSummary | undefined>
       whiteboardEpochRef={{ current: 0 }}
     />,
   );
-  return { openAgentTask };
+  return { openAgentTask, openAgentLatestMessage };
 }
 
-describe("SidePanel 跨子会话并行状态展示", () => {
-  it("区分本会话执行中、跨会话标题与多会话并行，展开详情与点击跳转正常", () => {
+describe("SidePanel 按当前子会话隔离成员工作状态", () => {
+  it("仅对当前会话有任务或允许回退的成员置顶并展示状态，其它子会话忙碌的成员不标蓝点也不置顶", () => {
     const now = new Date().toISOString();
-    const { openAgentTask } = renderSidePanel({
-      "agent-same": {
-        count: 1,
-        seq: 10,
-        status: "执行中",
-        preview: "本会话任务",
-        runningSince: now,
+    const { openAgentTask, openAgentLatestMessage } = renderSidePanel(
+      {
+        "agent-other-session": undefined,
+        "agent-here": {
+          count: 1,
+          seq: 10,
+          status: "执行中",
+          preview: "本会话任务",
+          runningSince: now,
+        },
+        "agent-waiting": {
+          count: 1,
+          seq: 12,
+          attention: "等你回答",
+          shortAttention: "待回答",
+          preview: "请确认方案",
+        },
       },
-      "agent-other": {
-        count: 1,
-        seq: 12,
-        status: "执行中",
-        sessionTitle: "代码评审",
-        preview: "评审 diff",
-        runningSince: now,
-      },
-      "agent-multi": {
-        count: 2,
-        seq: 15,
-        status: "执行中",
-        concurrentCount: 2,
-        sessionTitles: ["主对话", "性能排查"],
-        preview: "排查热点",
-        runningSince: now,
-      },
-    });
+      { isAgentBusy: () => false },
+    );
 
-    // 折叠默认态：本会话保持「执行中」，跨会话标目标会话名，双会话标「2 会话并行」
-    expect(screen.getByText("执行中")).toBeTruthy();
-    expect(screen.getByText("代码评审")).toBeTruthy();
-    expect(screen.getByText("2 会话并行")).toBeTruthy();
+    const names = [...document.querySelectorAll("#side-panel-members .member-name")].map(
+      (el) => el.textContent,
+    );
+    // 排序：当前会话待回答(0) → 当前会话执行中(1) → 仅在其它子会话忙的成员归为普通在线(2)
+    expect(names).toEqual(["agent-waiting", "agent-here", "agent-other-session"]);
+    expect(screen.getByRole("heading", { name: "当前任务 2" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "其他在线成员 1" })).toBeTruthy();
 
-    // 展开详情：每行展示任务状态与预览
+    const rowOf = (name: string) =>
+      document.getElementById(`side-member-p-${name}`)!.querySelector(".member")!;
+    // 仅在其它子会话忙的成员：房间级 status 虽为 busy，但不置顶、不亮蓝点、不显示「处理中」
+    expect(rowOf("agent-other-session").classList.contains("has-task")).toBe(false);
+    expect(rowOf("agent-other-session").querySelector(".status-dot.busy")).toBeNull();
+    expect(rowOf("agent-other-session").querySelector(".member-brief")).toBeNull();
+
+    // 当前会话等你回答（未在执行）：虽 participant.status 为 busy，也不应亮蓝点
+    expect(rowOf("agent-waiting").querySelector(".status-dot.busy")).toBeNull();
+    // 当前会话执行中：亮蓝点并计时
+    expect(rowOf("agent-here").querySelector(".status-dot.busy")).toBeTruthy();
+    expect(rowOf("agent-here").querySelector(".member-elapsed")).toBeTruthy();
+
+    // 展开详情：展示当前会话状态与任务预览分列渲染
     fireEvent.click(screen.getByRole("button", { name: "显示详情" }));
-    expect(screen.getByText("执行中 · 代码评审")).toBeTruthy();
-    expect(screen.getByText("2 会话并行")).toBeTruthy();
-    expect(screen.getByText("排查热点")).toBeTruthy();
+    const works = [...document.querySelectorAll(".member-work")];
+    expect(works).toHaveLength(2);
+    expect(works[0]!.textContent).toContain("请确认方案");
+    const spans = works[1]!.querySelectorAll("span");
+    expect(spans).toHaveLength(2);
+    expect(spans[0]!.textContent).toBe("执行中");
+    expect(spans[1]!.textContent).toBe("本会话任务");
 
-    // 点击成员行触发跳转回调
-    fireEvent.click(screen.getByText("agent-multi"));
-    expect(openAgentTask).toHaveBeenCalledWith("agent-multi");
+    // 点击当前会话在办成员跳任务；点击其它子会话忙的成员按空闲成员跳最近消息
+    fireEvent.click(screen.getByText("agent-here"));
+    expect(openAgentTask).toHaveBeenCalledWith("agent-here");
+    fireEvent.click(screen.getByText("agent-other-session"));
+    expect(openAgentLatestMessage).toHaveBeenCalledWith("agent-other-session");
   });
 
-  it("展开详情态长子会话标题与任务预览分列渲染，便于长标题截断而不挤没预览", () => {
-    const now = new Date().toISOString();
-    renderSidePanel({
-      "agent-long": {
-        count: 1,
-        seq: 20,
-        status: "执行中",
-        sessionTitle: "前端并发子会话交互与移动端抽屉适配验证",
-        preview: "验证窄屏与长标题排版",
-        runningSince: now,
-      },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "显示详情" }));
-    const work = document.querySelector(".member-work");
-    expect(work).toBeTruthy();
-    const spans = work!.querySelectorAll("span");
-    expect(spans).toHaveLength(2);
-    expect(spans[0]!.textContent).toBe("执行中 · 前端并发子会话交互与移动端抽屉适配验证");
-    expect(spans[1]!.textContent).toBe("验证窄屏与长标题排版");
+  it("旧版 Bridge 无调用记录且 isAgentBusy 允许回退时，仍展示蓝点与「处理中」并置顶", () => {
+    renderSidePanel(
+      { "agent-legacy": undefined },
+      { isAgentBusy: (participant) => participant.status === "busy" },
+    );
+    expect(screen.getByRole("heading", { name: "当前任务 1" })).toBeTruthy();
+    expect(screen.getByText("处理中")).toBeTruthy();
+    expect(document.querySelector("#side-member-p-agent-legacy .status-dot.busy")).toBeTruthy();
   });
 });

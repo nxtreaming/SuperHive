@@ -8704,6 +8704,212 @@ describe("App mention autocomplete", () => {
     expect(screen.queryByText(/@helper 在办的第/)).toBeNull();
   });
 
+  it("右侧成员列表按当前子会话隔离：其它子会话忙碌的 Agent 不在当前会话置顶、亮蓝点或计时，切入该子会话才显示", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+    const subA = "99999999-9999-4999-8999-9999999999a1";
+    const subB = "99999999-9999-4999-8999-9999999999b2";
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    document.querySelector<HTMLElement>(".message-list")!.scrollTo = vi.fn();
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const bee = {
+      ...participant("00000000-0000-4000-8000-000000000002", "rd-mini-bee", "agent"),
+      status: "busy" as const,
+    };
+    const idle = participant("00000000-0000-4000-8000-000000000003", "idle-bot", "agent");
+    const subAsk: ChatMessage = {
+      id: "00000000-0000-4000-8000-000000000401",
+      roomId: "general",
+      sessionId: subA,
+      seq: 10,
+      senderId: self.id,
+      senderName: "Alice",
+      senderType: "human",
+      content: "@rd-mini-bee 复核 PR #47",
+      mentions: ["rd-mini-bee"],
+      traceId: "trace-sub-a",
+      hopCount: 0,
+      createdAt: "2026-12-25T07:00:00.000Z",
+    };
+    const subRunning: Invocation = {
+      id: "00000000-0000-4000-8000-000000000402",
+      roomId: "general",
+      sessionId: subA,
+      messageId: subAsk.id,
+      agentId: bee.id,
+      agentName: "rd-mini-bee",
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "running",
+      attempts: 1,
+      startedAt: new Date(Date.now() - 5_000).toISOString(),
+      createdAt: "2026-12-25T07:00:00.000Z",
+      updatedAt: "2026-12-25T07:00:05.000Z",
+    };
+    act(() => {
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, idle, bee],
+        messages: [subAsk],
+        latestSeq: 10,
+        invocations: [subRunning],
+      });
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: {
+          ...roomSummary("general"),
+          latestSeq: 10,
+          sessions: [
+            { id: "main", title: "", firstSeq: 1, latestSeq: 1, unreadSeq: 1, archived: false },
+            {
+              id: subA,
+              title: "ISSUE&PR",
+              firstSeq: 10,
+              latestSeq: 10,
+              unreadSeq: 10,
+              archived: false,
+            },
+            {
+              id: subB,
+              title: "其它话题",
+              firstSeq: 11,
+              latestSeq: 11,
+              unreadSeq: 11,
+              archived: false,
+            },
+          ],
+        },
+      });
+    });
+
+    const memberRow = (name: string) =>
+      [...document.querySelectorAll<HTMLElement>(".member-list .member")].find(
+        (row) => row.querySelector("strong")?.firstChild?.textContent === name,
+      )!;
+    const sidebar = within(screen.getByLabelText("成员列表"));
+
+    // 1. 在主对话查看：rd-mini-bee 只在 ISSUE&PR 忙，虽房间级 status=busy，但主对话不置顶、无蓝点、无计时、无「处理中」
+    await waitFor(() => expect(memberRow("rd-mini-bee")).toBeTruthy());
+    expect(sidebar.queryByRole("heading", { name: /^当前任务/ })).toBeNull();
+    expect(sidebar.getByRole("heading", { name: "在线成员" })).toBeTruthy();
+    const mainBeeRow = memberRow("rd-mini-bee");
+    expect(mainBeeRow.classList.contains("has-task")).toBe(false);
+    expect(mainBeeRow.querySelector(".status-dot.busy")).toBeNull();
+    expect(mainBeeRow.querySelector(".member-elapsed")).toBeNull();
+    expect(mainBeeRow.querySelector(".member-brief")).toBeNull();
+    expect(document.getElementById(mainBeeRow.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "点击跳到最近一条消息",
+    );
+
+    // 2. 切入 ISSUE&PR 子会话：rd-mini-bee 置顶到「当前任务 1」，亮蓝点、计时并显示「执行中」，点击跳到过程卡
+    const sessionRow = (title: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(".session-branch .session-row")].find(
+        (button) => button.textContent?.includes(title),
+      )!;
+    await user.click(sessionRow("ISSUE&PR"));
+    await waitFor(() => expect(memberRow("rd-mini-bee").classList.contains("has-task")).toBe(true));
+    expect(sidebar.getByRole("heading", { name: "当前任务 1" })).toBeTruthy();
+    const subBeeRow = memberRow("rd-mini-bee");
+    expect(subBeeRow.querySelector(".status-dot.busy")).toBeTruthy();
+    expect(subBeeRow.querySelector(".member-elapsed")).toBeTruthy();
+    expect(subBeeRow.querySelector(".member-brief")?.textContent).toBe("执行中");
+    await user.click(subBeeRow);
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector(".message-list")!
+          .shadowRoot!.querySelector(
+            `.thinking-card.jump-flash[data-invocation-id="${subRunning.id}"]`,
+          ),
+      ).toBeTruthy(),
+    );
+
+    // 3. 切入另一个空闲子会话「其它话题」：rd-mini-bee 再次不置顶、无蓝点、无计时
+    await user.click(sessionRow("其它话题"));
+    await waitFor(() =>
+      expect(memberRow("rd-mini-bee").classList.contains("has-task")).toBe(false),
+    );
+    expect(sidebar.queryByRole("heading", { name: /^当前任务/ })).toBeNull();
+    expect(memberRow("rd-mini-bee").querySelector(".status-dot.busy")).toBeNull();
+    expect(memberRow("rd-mini-bee").querySelector(".member-elapsed")).toBeNull();
+
+    // 4. 切回主对话，并在主对话增加一条 waiting_human（此时 ISSUE&PR 仍在 running）：主对话只显示「等你回答」且不亮蓝点
+    const mainBtn = [
+      ...document.querySelectorAll<HTMLButtonElement>(".session-branch .session-row"),
+    ].find((button) => button.textContent?.includes("主对话"))!;
+    await user.click(mainBtn);
+    const mainAsk: ChatMessage = {
+      id: "00000000-0000-4000-8000-000000000403",
+      roomId: "general",
+      seq: 12,
+      senderId: self.id,
+      senderName: "Alice",
+      senderType: "human",
+      content: "@rd-mini-bee 主对话确认一下",
+      mentions: ["rd-mini-bee"],
+      traceId: "trace-main",
+      hopCount: 0,
+      createdAt: "2026-12-25T07:01:00.000Z",
+    };
+    const mainWaiting: Invocation = {
+      id: "00000000-0000-4000-8000-000000000404",
+      roomId: "general",
+      messageId: mainAsk.id,
+      agentId: bee.id,
+      agentName: "rd-mini-bee",
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "waiting_human",
+      attempts: 1,
+      createdAt: "2026-12-25T07:01:00.000Z",
+      updatedAt: "2026-12-25T07:01:02.000Z",
+    };
+    act(() => {
+      socket.serverEvent({ type: "message.created", message: mainAsk });
+      socket.serverEvent({ type: "invocation.updated", invocation: mainWaiting });
+    });
+    await waitFor(() => expect(memberRow("rd-mini-bee").classList.contains("has-task")).toBe(true));
+    const waitingRow = memberRow("rd-mini-bee");
+    expect(waitingRow.querySelector(".member-brief.warning")?.textContent).toBe("等你回答");
+    expect(waitingRow.querySelector(".status-dot.busy")).toBeNull();
+    expect(waitingRow.querySelector(".member-elapsed")).toBeNull();
+
+    // 5. 主对话再开始一条 running（双会话并发）：主对话只计主对话任务，不提示「2 会话并行」且不混入 ISSUE&PR
+    const mainRun: Invocation = {
+      ...mainWaiting,
+      status: "running",
+      startedAt: new Date(Date.now() - 2_000).toISOString(),
+      updatedAt: "2026-12-25T07:01:05.000Z",
+    };
+    act(() => {
+      socket.serverEvent({ type: "invocation.updated", invocation: mainRun });
+    });
+    await waitFor(() =>
+      expect(memberRow("rd-mini-bee").querySelector(".member-brief")?.textContent).toBe("执行中"),
+    );
+    const mainRunningRow = memberRow("rd-mini-bee");
+    expect(mainRunningRow.querySelector(".status-dot.busy")).toBeTruthy();
+    expect(
+      document.getElementById(mainRunningRow.getAttribute("aria-describedby")!)?.textContent,
+    ).toBe("正在处理 #12 · 点击跳过去");
+    await user.click(mainRunningRow);
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector(".message-list")!
+          .shadowRoot!.querySelector(
+            `.thinking-card.jump-flash[data-invocation-id="${mainRun.id}"]`,
+          ),
+      ).toBeTruthy(),
+    );
+    expect(screen.queryByText(/@rd-mini-bee 在办的第/)).toBeNull();
+  });
+
   it("offers send-and-insert only when the draft mentions an agent that is running", async () => {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.notify-prompt-dismissed", "true");

@@ -61,7 +61,13 @@ import { todoApi, todoFromMessage } from "./todo-api";
 import { useMessageActions } from "./use-message-actions";
 import { splitMentions } from "./machine-message";
 import { plainPreview } from "./activity";
-import { agentTaskAttention, agentTasks, isRunningTask, nextAgentTaskIndex } from "./agent-tasks";
+import {
+  agentsActiveInOtherSessions,
+  agentTaskAttention,
+  agentTasks,
+  isRunningTask,
+  nextAgentTaskIndex,
+} from "./agent-tasks";
 import { indexLatestAgentMessages } from "./agent-latest-message";
 import { answerAwaits, attentionLabels, awaitingAnswerLabel } from "./attention";
 import { ArtifactsPanel, useArtifactCount } from "./artifacts";
@@ -676,8 +682,8 @@ export function useRoomWorkspace({
     username,
   });
   // 成员列表里点 Agent：有等你回答、等你放行、等你决定的先跳过去，否则跳到它在做的事；短时间内再点同一个，循环到下一条。
-  // 名字旁的计时、点它跳到哪都只看当前房间这个成员的：别的房间同名 Agent 是另一个进程，它在干活不代表这里的忙
-  const agentTasksByName = useMemo(() => {
+  // 名字旁的计时、忙碌状态和点击跳转都严格按当前房间当前会话隔离：别的房间或别的子会话在干活，不代表当前会话忙
+  const { agentTasksByName, otherSessionActiveAgents } = useMemo(() => {
     // 在办调用里当前房间的 + 当前房间实时的（后者更新，同一条以它为准）
     const all = [...activeInvocations.values(), ...room.invocations.values()].filter(
       (invocation) => invocation.roomId === currentRoomId,
@@ -687,12 +693,23 @@ export function useRoomWorkspace({
       const tasks = agentTasks(all, name, currentRoomId, { username, isOwner, sessionId });
       if (tasks.length) byName.set(name, tasks);
     }
-    return byName;
+    return {
+      agentTasksByName: byName,
+      otherSessionActiveAgents: agentsActiveInOtherSessions(all, currentRoomId, sessionId),
+    };
   }, [activeInvocations, room.invocations, currentRoomId, username, isOwner, sessionId]);
   const lastAgentTaskRef = useRef<{ agent: string; id: string; at: number } | undefined>(undefined);
-  function sessionTitleOf(targetSessionId: string | undefined): string {
-    if (!targetSessionId) return t("主对话");
-    return currentRoom?.sessions?.find((item) => item.id === targetSessionId)?.title || t("子会话");
+  /**
+   * 房间级 participant.status === "busy" 的兜底判断：仅在主对话且其它子会话没有活跃任务时
+   * 才视为当前会话忙（兼容无 invocation 记录的旧版 Bridge），避免别的子会话在忙时把当前会话里的成员标蓝点或置顶。
+   */
+  function isAgentBusy(participant: Participant) {
+    return (
+      participant.type === "agent" &&
+      participant.status === "busy" &&
+      sessionId === undefined &&
+      !otherSessionActiveAgents.has(participant.username.toLocaleLowerCase())
+    );
   }
   function agentTaskSummary(name: string) {
     const tasks = agentTasksByName.get(name.toLocaleLowerCase());
@@ -717,16 +734,6 @@ export function useRoomWorkspace({
       next && !next.mention && next.text.trim()
         ? next.text
         : parts.find((part) => !part.mention && part.text.trim())?.text;
-    const runningSessions: Array<string | undefined> = [];
-    for (const item of tasks) {
-      if (!isRunningTask(item)) continue;
-      if (!runningSessions.includes(item.sessionId)) runningSessions.push(item.sessionId);
-    }
-    const concurrentCount = runningSessions.length;
-    const sessionTitle =
-      first.sessionId !== sessionId ? sessionTitleOf(first.sessionId) : undefined;
-    const sessionTitles =
-      concurrentCount > 1 ? runningSessions.map((id) => sessionTitleOf(id)) : undefined;
     return {
       count: tasks.length,
       seq: trigger?.seq,
@@ -737,8 +744,6 @@ export function useRoomWorkspace({
           : first.status === "cancelling"
             ? t("停止中")
             : t("执行中"),
-      ...(sessionTitle ? { sessionTitle } : {}),
-      ...(concurrentCount > 1 ? { concurrentCount, sessionTitles } : {}),
       // 停下在等人：悬停提示写明是等你回答、等你放行还是等你决定（访客看别人的提问写「等 Bob 回答」）
       ...(attention
         ? {
@@ -785,7 +790,7 @@ export function useRoomWorkspace({
       locateAttention(task, messageSeq);
       return;
     }
-    // 正在执行：当前会话内直接跳到过程卡；跨会话或卡片还没挂上时先切到目标会话并跳到触发消息，卡片跟着闪
+    // 正在执行：直接跳到当前会话里的过程卡；卡片还没挂上时跳到触发消息，卡片跟着闪
     if (isRunningTask(task)) {
       if (task.sessionId === sessionId && jump.jumpToProcess(task.id)) return;
       jump.flashOrigin({ invocationIds: [task.id] });
@@ -962,6 +967,7 @@ export function useRoomWorkspace({
     recordTodoEpoch,
     recordMessageTodo,
     actions,
+    isAgentBusy,
     agentTaskSummary,
     openAgentTask,
     latestAgentMessageSeq,
@@ -1204,6 +1210,7 @@ export function RoomWorkspace({
     recordTodoEpoch,
     recordMessageTodo,
     actions,
+    isAgentBusy,
     agentTaskSummary,
     openAgentTask,
     latestAgentMessageSeq,
@@ -1582,6 +1589,7 @@ export function RoomWorkspace({
         agentDialogOpen={agentDialogOpen}
         agentSettingsButton={agentSettingsButton}
         agentTaskSummary={agentTaskSummary}
+        isAgentBusy={isAgentBusy}
         appendMention={appendMention}
         authToken={authToken}
         base={base}
