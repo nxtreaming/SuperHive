@@ -1249,6 +1249,7 @@ describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopbac
       payload: { secret: localSecret },
     });
     expect(ok.statusCode).toBe(200);
+    expect(ok.headers["cache-control"]).toBe("no-store");
     expect(ok.json()).toEqual({ ok: true });
     const rawCookie = String(ok.headers["set-cookie"]);
     expect(rawCookie).toContain(`hive_local=${localSecret}`);
@@ -1269,13 +1270,13 @@ describe("Issue #42 本机密钥信任、/api/local/exchange 与 --trust-loopbac
         await app.inject({ url: "/api/access", remoteAddress: "127.0.0.1", headers: cookieHeader })
       ).json(),
     ).toMatchObject({ role: "owner", joinToken: "test-token" });
-    const sessionOwnerToken = (
-      await app.inject({
-        url: "/api/local/session",
-        remoteAddress: "127.0.0.1",
-        headers: cookieHeader,
-      })
-    ).json().ownerToken as string;
+    const sessionResponse = await app.inject({
+      url: "/api/local/session",
+      remoteAddress: "127.0.0.1",
+      headers: cookieHeader,
+    });
+    expect(sessionResponse.headers["cache-control"]).toBe("no-store");
+    const sessionOwnerToken = sessionResponse.json().ownerToken as string;
     // /api/local/session 下发的 ownerToken 是每次启动生成的临时令牌，绝不泄露磁盘持久化 localSecret
     expect(sessionOwnerToken).toMatch(/^[0-9a-f]{64}$/);
     expect(sessionOwnerToken).not.toBe(localSecret);

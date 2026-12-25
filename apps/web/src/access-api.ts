@@ -37,23 +37,26 @@ export function parseInviteHash(hash: string): { roomId?: string; token?: string
 export function parseLocalHash(hash: string): { secret?: string; nextHash: string } {
   const value = hash.replace(/^#/, "");
   if (!value) return { nextHash: hash };
+  const qIndex = value.indexOf("?");
+  if (qIndex >= 0) {
+    const room = value.slice(0, qIndex);
+    const params = new URLSearchParams(value.slice(qIndex + 1));
+    const secret = params.get("local")?.trim() || undefined;
+    if (!secret) return { nextHash: hash };
+    params.delete("local");
+    const rest = params.toString();
+    const prefix = room ? `#${room}` : "";
+    return { secret, nextHash: rest ? `${prefix}?${rest}` : prefix };
+  }
   if (value.startsWith("local=") || value.includes("&local=")) {
     const params = new URLSearchParams(value);
     const secret = params.get("local")?.trim() || undefined;
+    if (!secret) return { nextHash: hash };
     params.delete("local");
     const rest = params.toString();
-    return { ...(secret ? { secret } : {}), nextHash: rest ? `#${rest}` : "" };
+    return { secret, nextHash: rest ? `#${rest}` : "" };
   }
-  const qIndex = value.indexOf("?");
-  if (qIndex < 0) return { nextHash: hash };
-  const room = value.slice(0, qIndex);
-  const params = new URLSearchParams(value.slice(qIndex + 1));
-  const secret = params.get("local")?.trim() || undefined;
-  if (!secret) return { nextHash: hash };
-  params.delete("local");
-  const rest = params.toString();
-  const prefix = room ? `#${room}` : "";
-  return { secret, nextHash: rest ? `${prefix}?${rest}` : prefix };
+  return { nextHash: hash };
 }
 
 /**

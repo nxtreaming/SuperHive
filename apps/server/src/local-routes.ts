@@ -515,15 +515,22 @@ export function registerLocalAgentRoutes(
     if (!isLocal(request).local) return {};
     return { owner: { mode: "local", ownerToken, hostLabel } };
   }
-  app.get("/api/local/session", async (request) => localSession(request));
+  app.get("/api/local/session", async (request, reply) => {
+    void reply.header("Cache-Control", "no-store");
+    return localSession(request);
+  });
   if (rooms.npmUpdates)
-    app.get("/api/local/update/session", async (request) => localSession(request, true));
+    app.get("/api/local/update/session", async (request, reply) => {
+      void reply.header("Cache-Control", "no-store");
+      return localSession(request, true);
+    });
 
   /**
    * 网页带 #local=<密钥> 打开时，POST 到这里换成 HttpOnly、SameSite=Strict 的 cookie；
    * 要求网络上是本机且密钥匹配，失败按来源地址限流。
    */
   app.post("/api/local/exchange", async (request, reply) => {
+    void reply.header("Cache-Control", "no-store");
     const network = isLocalNetwork(request);
     if (!network.local) {
       return reply.code(403).send(errorText(notLocalReason(request, network)));

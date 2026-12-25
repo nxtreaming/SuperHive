@@ -45,6 +45,7 @@ async function setup(change: Partial<NpmUpdateInfo> = {}) {
     remoteAddress: "127.0.0.1",
     headers: { host: "localhost", "x-hive-owner": localSecret },
   });
+  expect(session.headers["cache-control"]).toBe("no-store");
   const headers = { host: "localhost", "x-hive-owner": session.json().ownerToken as string };
   return { app, manager, headers };
 }

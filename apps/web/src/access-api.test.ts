@@ -17,11 +17,22 @@ describe("限时邀请的前端工具", () => {
 
   it("解析 #local=<密钥> 并生成清掉密钥后的 hash", () => {
     expect(parseLocalHash("#local=abc123")).toEqual({ secret: "abc123", nextHash: "" });
+    expect(parseLocalHash("#foo=1&local=abc123")).toEqual({ secret: "abc123", nextHash: "#foo=1" });
     expect(parseLocalHash("#build?local=abc123&invite=hvi_1")).toEqual({
       secret: "abc123",
       nextHash: "#build?invite=hvi_1",
     });
+    expect(parseLocalHash("#build?session=xyz&local=abc123")).toEqual({
+      secret: "abc123",
+      nextHash: "#build?session=xyz",
+    });
+    expect(parseLocalHash("#build?session=xyz&local=abc123&invite=hvi_1")).toEqual({
+      secret: "abc123",
+      nextHash: "#build?session=xyz&invite=hvi_1",
+    });
     expect(parseLocalHash("#build?local=abc123")).toEqual({ secret: "abc123", nextHash: "#build" });
+    expect(parseLocalHash("#build?local=")).toEqual({ nextHash: "#build?local=" });
+    expect(parseLocalHash("#local=")).toEqual({ nextHash: "#local=" });
     expect(parseLocalHash("#build")).toEqual({ nextHash: "#build" });
   });
 
