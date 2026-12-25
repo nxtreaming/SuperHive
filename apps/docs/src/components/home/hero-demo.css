@@ -280,10 +280,10 @@
 .hd-room-scroll {
   flex: 1;
   min-height: 0;
-  padding: 0.5em;
-  margin-inline: -0.2em;
+  padding: 0.5em 0.85em;
+  margin-inline: -0.55em;
+  overflow-x: hidden;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .hd-rooms,
@@ -579,7 +579,6 @@
   min-height: 0;
   padding: 1.2em 1.3em 0.6em;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .hd-msgs[hidden] {
@@ -1247,7 +1246,6 @@
   min-height: 0;
   padding: 0 0.6em 0.6em;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 
 .hd-tabs[hidden],
