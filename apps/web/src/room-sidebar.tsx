@@ -274,7 +274,8 @@ export function RoomSidebar({
           onOpen={(target, options) => {
             if (options?.sessionId && options.sessionId !== "main")
               setExpandedRemoteSessions((current) => ({ ...current, [target.id]: true }));
-            remote?.openRoom(target, options);
+            if (options) remote?.openRoom(target, options);
+            else remote?.openRoom(target);
             // 窄窗口里左侧栏是抽屉：放到右边以后收起来，露出那个房间
             closeMobilePanel(false);
           }}

@@ -233,7 +233,8 @@ export function AccessGate() {
         let handoffProblem: string | undefined;
         if (handoff.code) {
           const room = handoff.roomId ?? "";
-          window.history.replaceState(window.history.state, "", room ? `#${room}` : "#");
+          if (room) stripInviteFromHash(room);
+          else window.history.replaceState(window.history.state, "", "#");
           if (access.role !== "owner") {
             const handed = await redeemHandoff(base, handoff.code).then(
               (session) => ({ session }),
@@ -259,7 +260,8 @@ export function AccessGate() {
               }
               localStorage.setItem(GUEST_TOKEN_KEY, session.token);
               localStorage.setItem("superhive.username", session.username);
-              if (target !== handoff.roomId) stripInviteFromHash(target);
+              if (target !== handoff.roomId)
+                window.history.replaceState(window.history.state, "", `#${target}`);
               setState({ kind: "guest", guest: { ...session, roomId: target } });
               return;
             }

@@ -336,6 +336,43 @@ describe("AccessGate", () => {
       expect(screen.queryByLabelText("你的用户名")).toBeNull();
     });
 
+    it("交接码带 session / sessions 参数：去掉交接码但保留会话定位，交给 App 消费后清理 hash", async () => {
+      const subId = "11111111-2222-4333-8444-55555555555a";
+      for (const suffix of [`session=${subId}`, "sessions=all", "sessions=new"]) {
+        cleanup();
+        localStorage.clear();
+        window.history.replaceState(null, "", `/#kx001?handoff=abcdefghijklmnopqrst&${suffix}`);
+        const replaceSpy = vi.spyOn(window.history, "replaceState");
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (url: string) => {
+            if (String(url).endsWith("/api/access"))
+              return json({ role: "none", reason: "no_invite" });
+            if (String(url).endsWith("/api/guest-handoff/redeem")) {
+              return json({
+                role: "guest",
+                kind: "human",
+                ...room("general"),
+                username: "alice",
+                token: "hvs_alice",
+                rooms: [room("general"), room("kx001")],
+              });
+            }
+            return json({}, 503);
+          }),
+        );
+        render(<AccessGate />);
+        await vi.waitFor(() =>
+          expect(localStorage.getItem("superhive.guest-token")).toBe("hvs_alice"),
+        );
+        // AccessGate 剥掉 handoff 时保留 ?session / ?sessions，随后挂载的 App 消费并收尾为 #kx001
+        const urls = replaceSpy.mock.calls.map(([, , url]) => String(url));
+        expect(urls[0]).toBe(`#kx001?${suffix}`);
+        expect(window.location.hash).toBe("#kx001");
+        replaceSpy.mockRestore();
+      }
+    });
+
     it("交接码过期、用过了：照实说明怎么办，不静默停在空白页", async () => {
       localStorage.clear();
       window.history.replaceState(null, "", "/#kx001?handoff=abcdefghijklmnopqrst");
